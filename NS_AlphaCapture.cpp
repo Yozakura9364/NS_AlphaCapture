@@ -83,6 +83,9 @@ struct config {
 	// Optional capture-only exclusion for scene-effect pixel shaders (water, clouds, …).
 	// Comma-separated list in the ini; matched draws are skipped during capture replay.
 	std::unordered_set<uint32_t> capture_exclude_pixel_shader_hashes;
+	// 流水线拍摄（FlowShootPlugin 等）的触发文件名：输出目录下该文件存在即视为
+	// 按下捕获热键，消费后删除。相对名按输出目录解析，绝对路径亦可；0 关闭。
+	std::string trigger_file = ".ns-trigger";
 	// 命名屏蔽组（可独立开关）。
 	std::vector<exclude_group> exclude_groups;
 };
@@ -1152,6 +1155,10 @@ bool load_config() {
 
 	read_hotkey(entries, "CaptureKey", "CaptureModifiers", fresh.capture_key, fresh.capture_modifiers);
 	read_hotkey(entries, "ReloadKey", "ReloadModifiers", fresh.reload_key, fresh.reload_modifiers);
+	if (const std::string *trigger_value = find_config_value(entries, "TriggerFile")) {
+		const std::string trimmed = trim_ascii(*trigger_value);
+		fresh.trigger_file = (trimmed == "0") ? std::string() : trimmed;
+	}
 	const auto read_bool = [&entries](const char *name, bool &target) {
 		if (const std::string *value = find_config_value(entries, name))
 			target = *value == "1" || *value == "true" || *value == "TRUE";
@@ -1354,6 +1361,26 @@ bool ensure_output_directory() {
 		return false;
 	const DWORD attributes = GetFileAttributesW(g.output_dir.c_str());
 	return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+}
+
+// 流水线拍摄的触发文件轮询：输出目录下（或绝对路径）触发文件存在即删除并返回 true，
+// 与捕获热键等效。删除失败（写入方仍持有句柄）时下帧重试，保证一次写入至多触发一次。
+static bool poll_trigger_file() {
+	const std::string &configured = g.cfg.trigger_file;
+	if (configured.empty() || g.output_dir.empty())
+		return false;
+	std::wstring name;
+	if (!utf8_to_wide(configured, name) || name.empty())
+		return false;
+	const bool absolute = configured.size() >= 2 && configured[1] == ':'
+		|| !configured.empty() && (configured.front() == '\\' || configured.front() == '/');
+	const std::wstring trigger = absolute ? name : g.output_dir + L"\\" + name;
+	if (GetFileAttributesW(trigger.c_str()) == INVALID_FILE_ATTRIBUTES)
+		return false;
+	if (!DeleteFileW(trigger.c_str()))
+		return false;
+	log_line("trigger file detected: %s", configured.c_str());
+	return true;
 }
 
 bool save_output_directory(const std::string &configured_value) {
@@ -4886,7 +4913,7 @@ void on_reshade_present(effect_runtime *runtime) {
 	}
 
 	const bool capture_pressed = runtime_hotkey_pressed(runtime, g.cfg.capture_key,
-		g.cfg.capture_modifiers);
+		g.cfg.capture_modifiers) || poll_trigger_file();
 	if (capture_pressed) {
 		reset_replay_frame_state();
 		g.game_image_valid = false;
