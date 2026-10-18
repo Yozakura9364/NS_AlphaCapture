@@ -1,47 +1,34 @@
 # NS Alpha Capture
 
-FFXIV（DX11 + ReShade）透明底截图插件。按一个热键，直接输出带透明通道的 RGBA PNG，无需后期抠图。
+NS Alpha Capture 是一个面向《最终幻想 XIV》DX11 的 ReShade 插件，用于将指定的
+场景绘制内容捕获为带透明通道的 RGBA 图像。它是面向特定场景的实验性捕获工具，
+不是通用截图导出器，也不替代游戏本身的渲染器。
 
 ## 原理
 
-FF14 的大量半透明效果（头发边缘、纱、睫毛等）不是真 alpha 混合，而是 **ordered-dither 网格**：用棋盘格镂空模拟半透明。常规截图对这类像素无能为力——要么带格子，要么整个丢掉。
+插件在正常渲染时根据配置的绘制规则识别目标场景渲染目标。一次捕获只影响一个
+游戏帧：插件将命中的游戏 draw 按原本顺序分别重放到两张私有的浮点渲染目标中：
 
-本插件的做法：
+- 纯黑背景；
+- 纯白背景。
 
-1. **网格学习**：addon 在 shader 创建时反汇编并记录所有含 `discard` 的像素 shader；运行时只检查这些 shader 是否使用 4x4 `A8_UNORM` 网格纹理，命中的 draw 记为 dither 网格签名。
-2. **同帧双底重放**：按下捕获键后的那一帧，普通不透明 draw 和命中的 dither draw 会被**按原顺序实际执行两次**，分别重放到插件私有的纯黑底和纯白底 `RGBA32F` 渲染目标上（dither draw 用连续 alpha 替代原网格）。
-3. **差值重建 alpha**：同一像素在黑底和白底上的颜色差，就是它的真实透明度——`alpha = 1 - (white - black) / (白底理论值 - 黑底理论值)`，逐通道解出干净的 RGBA。
+随后读取这两张图，并根据它们的差值重建直通 RGBA。这样保留的是命中 draw 的实际
+混合结果，而不是由黑底图和推测的 alpha 合成一张虚构白底图。
 
-整个过程在同一帧内完成，不读深度缓冲、不替换游戏 shader、不做统计估算，镜片（透镜反光）也在同一条链路里处理。
+核心捕获链不修改游戏 shader，也不依赖 ReShade 的 Generic Depth 或基于深度的主体
+蒙版。规则可覆盖 indexed draw，以及明确配置过的 non-indexed draw；未被规则覆盖
+的材质、粒子、界面、后处理效果和版本差异不会自动获得支持。
 
-## 输出
+可选的黑底、白底诊断图与最终透明图来自同一次捕获，用于检查双底重放与重建结果。
 
-- `*_Final.png` — 透明底 RGBA（默认输出）
-- `*_Black.png` / `*_White.png` — 同帧真实渲染的黑底/白底中间结果（默认关闭，用于检查链路）
+## 边界
 
-## 安装
-
-需要 ReShade 6.3.0+（含 Add-on 支持）。
-
-1. `NS_AlphaCapture.addon64` 和 `NS_AlphaCapture.ini` 放进 ReShade 插件搜索路径。
-2. `NS_AlphaBase.fx`、`NS_VFXCapture.fx` 放进 `reshade-shaders\NS\`。
-3. 进游戏，按 `Ctrl+Shift+F10` 捕获（`Ctrl+Shift+F9` 重读配置）。
-
-## 配置
-
-`NS_AlphaCapture.ini` 主要项（设置面板可改，改完 `Ctrl+Shift+F9` 生效）：
-
-| 项 | 默认 | 说明 |
-|---|---|---|
-| `OutputTransparent` | 1 | 输出透明图 |
-| `OutputBlack/White` | 0 | 输出黑底/白底图 |
-| `SaveGameImage` | 1 | 同时保存原游戏帧 |
-| `AutoMatch` | 1 | 自动网格签名匹配（关闭则回退 hash 表） |
-| `LensCapture` | 1 | 镜片隔离捕获 |
-| `OutputDirectory` / `FileNaming` | 空 | 留空自动继承 ReShade/GShade 的截图路径与命名 |
-
-日志写入插件同目录 `NS_AlphaCapture.log`。
+本项目仅针对《最终幻想 XIV》DX11 开发和验证，适用于可控的捕获场景。一次成功的
+捕获不代表所有人物材质、半透明物体、特效或界面元素都能在每个场景中被正确分离。
 
 ## 许可证
 
-MIT，见 `LICENSE.txt`。
+本项目采用 MIT 许可证，详见 `LICENSE.txt` 和 `THIRD_PARTY_NOTICES.txt`。
+
+《最终幻想 XIV》是 Square Enix Holdings Co., Ltd. 的商标。本项目是独立的社区项目，
+与 Square Enix 或 ReShade 项目无隶属、赞助或认可关系。

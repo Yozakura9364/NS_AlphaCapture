@@ -147,7 +147,7 @@ test('exact rules live in format v2 sections and drive selectable replay', () =>
   assert.match(config, /^FormatVersion=2$/m)
   assert.match(config, /^AmountGroups=6$/m)
   assert.match(config, /^\[Group0\]$/m)
-  assert.match(config, /^Name=主体材质$/m)
+  assert.match(config, /^Name=Main Material$/m)
   assert.match(config, /^\[Group5\]$/m)
   assert.match(config, /^\[Group0_Rules\]$/m)
   assert.match(config, /^Rule0=1\|2184442637\|2160856356\|0\|6492\|0$/m)
@@ -689,8 +689,8 @@ test('stable build identifies the author and contains no lighting experiment cha
   assert.match(resource, /VALUE "ProductName", "NS Alpha Capture"/)
   assert.match(resource, /VALUE "CompanyName", "Nightingale Silence"/)
   assert.match(resource, /VALUE "FileDescription", "Transparent RGBA capture addon for FINAL FANTASY XIV"/)
-  assert.match(resource, /FILEVERSION 0,3,2,0/)
-  assert.match(resource, /PRODUCTVERSION 0,3,2,0/)
+  assert.match(resource, /FILEVERSION 0,3,7,0/)
+  assert.match(resource, /PRODUCTVERSION 0,3,7,0/)
   assert.match(build, /rc \/nologo \/fo NS_AlphaCapture\.res NS_AlphaCapture\.rc/)
   assert.match(build, /NS_AlphaCapture\.cpp NS_AlphaCapture\.res/)
   assert.doesNotMatch(source, /Author: Nightingale Silence|作者：Nightingale Silence/)
@@ -1029,7 +1029,10 @@ test('screenshot-excluded techniques are toggled in present (non-render timing),
   // effects 渲染回调里绝不做 technique 切换（避免管线重入死锁）
   assert.doesNotMatch(begin, /set_technique_state|enumerate_techniques/)
   assert.doesNotMatch(finish, /set_technique_state|enumerate_techniques/)
-  assert.match(finish, /capture_game_image\(runtime, "finish_effects"\)/)
+  // _Game.png 抓取挪到 reshade_overlay（effects 后、ImGui 栅格化前），避开 REST 残留；
+  // finish_effects 不再抓（REST 会提前触发它，导致读到上一帧残留的面板）。
+  assert.doesNotMatch(finish, /capture_game_image/)
+  assert.match(source, /void on_reshade_overlay\([^]*?capture_game_image\(runtime, "overlay"\)/)
   assert.match(source, /g\.screenshot_hidden_techniques\.clear\(\);/)
 })
 
@@ -1047,11 +1050,12 @@ test('game image capture falls back when ReShade skips effects callbacks', () =>
   const finish = source.match(/void on_reshade_finish_effects\([^]*?\n\}/)?.[0] ?? ''
 
   assert.match(source, /bool capture_game_image\(effect_runtime \*runtime, const char \*stage\)/)
-  assert.match(finish, /capture_game_image\(runtime, "finish_effects"\)/)
-  assert.match(overlay, /if \(g\.replay_capture_active && !g\.game_image_valid\)\s*capture_game_image\(runtime, "overlay_fallback"\)/s)
+  // finish_effects 不再抓（REST 会提前触发它，读到上一帧残留面板）
+  assert.doesNotMatch(finish, /capture_game_image/)
+  // overlay 是主抓取时机：effects 后、ImGui 栅格化前的干净画面
+  assert.match(overlay, /if \(g\.replay_capture_active && !g\.game_image_valid\)\s*capture_game_image\(runtime, "overlay"\)/s)
+  // present_fallback 保留为最后兜底（ReShade 跳过 effects/overlay 回调时）
   assert.match(present, /capture_game_image\(runtime, "present_fallback"\)/)
-  assert.match(present, /last clean point before external overlay addons/)
-  assert.match(overlay, /final fallback/)
   assert.match(source, /g\.game_image_valid = false;/)
 })
 
@@ -1063,15 +1067,25 @@ test('game image export is opaque like a regular ReShade screenshot', () => {
   assert.match(capture, /g\.game_image\.pixels\[index\] = 255/)
 })
 
-test('configured water pixel shader is skipped from capture replay only', () => {
+test('configured scene-effect pixel shaders (water, clouds, fog) are excluded on both draw paths', () => {
   const source = read('./NS_AlphaCapture.cpp')
   const config = read('./NS_AlphaCapture.ini')
-  const callback = source.match(/bool on_draw_indexed\([^]*?\n\}/)?.[0] ?? ''
+  const indexed = source.match(/bool on_draw_indexed\([^]*?\n\}/)?.[0] ?? ''
+  const nonindexed = source.match(/bool on_draw\([^]*?\n\}/)?.[0] ?? ''
 
-  assert.match(config, /^CaptureExcludePixelShaderHash=0xD24A3428$/m)
-  assert.match(source, /CaptureExcludePixelShaderHash/)
-  assert.match(callback, /g\.replay_capture_active && g\.cfg\.capture_exclude_pixel_shader_hash != 0/)
-  assert.match(callback, /hashes\.pixel == g\.cfg\.capture_exclude_pixel_shader_hash/)
-  assert.match(callback, /capture excluded pixel shader/)
-  assert.match(callback, /return false/)
+  // 排除组：ini 单键 CaptureExcludeGroups = Name|Enabled|hash,hash;...（Scene 组含水面 0xD24A3428）
+  assert.match(config, /^CaptureExcludeGroups=Scene\|1\|0xD24A3428/m)
+  // 单列表机制保留（向后兼容旧 ini）
+  assert.match(source, /read_u32_set\("CaptureExcludePixelShaderHash", fresh\.capture_exclude_pixel_shader_hashes\)/)
+  assert.match(source, /CaptureExcludeGroups/)
+  // 命名屏蔽组：ini 单键 CaptureExcludeGroups，编码 Name|Enabled|hash,hash;...
+  assert.match(source, /CaptureExcludeGroups/)
+  assert.match(source, /capture_exclude_pixel_shader_hashes/)
+  assert.match(source, /exclude_groups/)
+  assert.match(source, /is_excluded_pixel_shader\(uint32_t pixel_hash\)/)
+  // 索引 + 非索引两条路径都走排除判断（场景特效可能从非索引路径漏进）。
+  assert.match(indexed, /is_excluded_pixel_shader\(hashes\.pixel\)/)
+  assert.match(indexed, /capture excluded pixel shader/)
+  assert.match(indexed, /return false/)
+  assert.match(nonindexed, /is_excluded_pixel_shader\(hashes\.pixel\)/)
 })

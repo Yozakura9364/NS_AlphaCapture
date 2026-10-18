@@ -51,6 +51,14 @@ struct shader_rule {
 	int32_t vertex_offset = 0;
 };
 
+// 屏蔽组：一组 pixel shader hash，独立开关。把场景特效（水面/云层/雾气等）按组
+// 排除出捕获，误伤时可单独关掉某一组。ini 键 CaptureExcludeGroupN = Name|Enabled|hash,hash
+struct exclude_group {
+	std::string name;
+	bool enabled = true;
+	std::unordered_set<uint32_t> hashes;
+};
+
 struct config {
 	uint32_t capture_key = VK_F10;
 	uint32_t capture_modifiers = ns_white_backing::modifier_ctrl | ns_white_backing::modifier_shift;
@@ -72,8 +80,11 @@ struct config {
 	uint32_t lens_pixel_shader_hash = 3361469263u;
 	uint32_t lens_first_index = 6448u;
 	uint32_t lens_index_count = 276u;
-	// Optional capture-only exclusion for a known scene-water pixel shader.
-	uint32_t capture_exclude_pixel_shader_hash = 0;
+	// Optional capture-only exclusion for scene-effect pixel shaders (water, clouds, …).
+	// Comma-separated list in the ini; matched draws are skipped during capture replay.
+	std::unordered_set<uint32_t> capture_exclude_pixel_shader_hashes;
+	// 命名屏蔽组（可独立开关）。
+	std::vector<exclude_group> exclude_groups;
 };
 
 struct rgba_image {
@@ -260,6 +271,9 @@ struct state {
 	uint32_t hotkey_pending_modifiers = ns_white_backing::modifier_none;
 	std::array<char, 1024> output_path_input = {};
 	std::array<char, 512> file_naming_input = {};
+	// 屏蔽组编辑框的文本缓冲（每行一组：名字|开关1/0|hash,hash）。
+	std::array<char, 2048> exclude_groups_input = {};
+	bool exclude_groups_dirty = true;
 };
 
 state g;
@@ -285,6 +299,17 @@ bool is_target_depth_draw(uint32_t pixel_hash, uint32_t vertex_hash,
 			(index_count == 576 && first_index == 2920);
 	if (vertex_hash == 767615418)
 		return index_count == 5472 && first_index == 11040;
+	return false;
+}
+
+// 捕获时是否排除这个 pixel shader：单列表 ∪ 所有启用屏蔽组。
+bool is_excluded_pixel_shader(uint32_t pixel_hash) {
+	if (g.cfg.capture_exclude_pixel_shader_hashes.count(pixel_hash) != 0)
+		return true;
+	for (const exclude_group &grp : g.cfg.exclude_groups) {
+		if (grp.enabled && grp.hashes.count(pixel_hash) != 0)
+			return true;
+	}
 	return false;
 }
 
@@ -552,6 +577,127 @@ bool save_output_selection(bool output_black, bool output_white, bool output_tra
 	const bool write_ok = fwrite(content.data(), 1, content.size(), file) == content.size();
 	fclose(file);
 	return write_ok;
+}
+
+// 把屏蔽组编码成 ini 单键值：Name|Enabled|hash,hash;Name2|...
+std::string encode_exclude_groups(const std::vector<exclude_group> &groups) {
+	std::string out;
+	for (const exclude_group &grp : groups) {
+		if (!out.empty())
+			out += ";";
+		out += grp.name;
+		out += "|";
+		out += grp.enabled ? "1" : "0";
+		out += "|";
+		std::vector<uint32_t> sorted(grp.hashes.begin(), grp.hashes.end());
+		std::sort(sorted.begin(), sorted.end());
+		bool first = true;
+		for (uint32_t hash : sorted) {
+			if (!first)
+				out += ",";
+			char buffer[16];
+			snprintf(buffer, sizeof(buffer), "0x%08X", hash);
+			out += buffer;
+			first = false;
+		}
+	}
+	return out;
+}
+
+// 把 cfg 里的屏蔽组同步到编辑器文本缓冲（每行一组）。
+void sync_exclude_groups_editor() {
+	std::string text;
+	for (const exclude_group &grp : g.cfg.exclude_groups) {
+		text += grp.name;
+		text += "|";
+		text += grp.enabled ? "1" : "0";
+		text += "|";
+		std::vector<uint32_t> sorted(grp.hashes.begin(), grp.hashes.end());
+		std::sort(sorted.begin(), sorted.end());
+		bool first = true;
+		for (uint32_t hash : sorted) {
+			if (!first)
+				text += ",";
+			char buffer[16];
+			snprintf(buffer, sizeof(buffer), "0x%08X", hash);
+			text += buffer;
+			first = false;
+		}
+		text += "\n";
+	}
+	strncpy(g.exclude_groups_input.data(), text.c_str(), g.exclude_groups_input.size() - 1);
+	g.exclude_groups_input.back() = '\0';
+}
+
+// 解析一行 Name|Enabled|hash,hash 到 exclude_group。
+bool parse_exclude_group_line(const std::string &line, exclude_group &group) {
+	const size_t first_bar = line.find('|');
+	const size_t second_bar = first_bar == std::string::npos ? std::string::npos :
+		line.find('|', first_bar + 1);
+	if (first_bar == std::string::npos || second_bar == std::string::npos)
+		return false;
+	group.name = trim_ascii(line.substr(0, first_bar));
+	const std::string enabled_text = trim_ascii(line.substr(first_bar + 1, second_bar - first_bar - 1));
+	group.enabled = enabled_text != "0" && enabled_text != "false" && enabled_text != "False";
+	group.hashes.clear();
+	const std::string hashes_text = line.substr(second_bar + 1);
+	for (size_t s = 0; ; ) {
+		const size_t comma = hashes_text.find(',', s);
+		const std::string token = trim_ascii(hashes_text.substr(s,
+			comma == std::string::npos ? std::string::npos : comma - s));
+		if (!token.empty()) {
+			char *end = nullptr;
+			const unsigned long parsed = std::strtoul(token.c_str(), &end, 0);
+			if (end != token.c_str() && end != nullptr && *end == '\0' &&
+				parsed <= UINT32_MAX && parsed != 0)
+				group.hashes.insert(static_cast<uint32_t>(parsed));
+		}
+		if (comma == std::string::npos)
+			break;
+		s = comma + 1;
+	}
+	return !group.name.empty();
+}
+
+// 应用编辑器文本：逐行解析每组 → 写回 ini → 更新 cfg。
+bool apply_exclude_groups_editor() {
+	std::vector<exclude_group> groups;
+	const std::string text(g.exclude_groups_input.data());
+	for (size_t ls = 0; ls <= text.size(); ) {
+		const size_t le = text.find('\n', ls);
+		const std::string line = trim_ascii(text.substr(ls,
+			le == std::string::npos ? std::string::npos : le - ls));
+		if (!line.empty()) {
+			exclude_group grp;
+			if (!parse_exclude_group_line(line, grp))
+				return false;
+			groups.push_back(std::move(grp));
+		}
+		if (le == std::string::npos)
+			break;
+		ls = le + 1;
+	}
+	FILE *file = nullptr;
+	if (_wfopen_s(&file, g.config_path.c_str(), L"rb") != 0 || file == nullptr)
+		return false;
+	fseek(file, 0, SEEK_END);
+	const long length = ftell(file);
+	fseek(file, 0, SEEK_SET);
+	std::string content(length > 0 ? static_cast<size_t>(length) : 0, '\0');
+	const bool read_ok = content.empty() || fread(content.data(), 1, content.size(), file) == content.size();
+	fclose(file);
+	if (!read_ok)
+		return false;
+	if (!set_capture_ini_value(content, "CaptureExcludeGroups", encode_exclude_groups(groups)))
+		return false;
+	if (_wfopen_s(&file, g.config_path.c_str(), L"wb") != 0 || file == nullptr)
+		return false;
+	const bool write_ok = fwrite(content.data(), 1, content.size(), file) == content.size();
+	fclose(file);
+	if (!write_ok)
+		return false;
+	g.cfg.exclude_groups = std::move(groups);
+	return true;
 }
 
 std::string trim_ascii(const std::string &value);
@@ -1078,15 +1224,84 @@ bool load_config() {
 		target = static_cast<uint32_t>(parsed);
 		return true;
 	};
+	// Comma-separated list of pixel shader hashes to exclude from capture (water, clouds, …).
+	const auto read_u32_set = [&entries](const char *name, std::unordered_set<uint32_t> &target) {
+		target.clear();
+		const std::string *value = find_config_value(entries, name);
+		if (value == nullptr || value->empty())
+			return true;
+		size_t start = 0;
+		while (true) {
+			const size_t comma = value->find(',', start);
+			std::string token = value->substr(start,
+				comma == std::string::npos ? std::string::npos : comma - start);
+			const size_t b = token.find_first_not_of(" \t");
+			const size_t e = token.find_last_not_of(" \t");
+			if (b != std::string::npos) {
+				token = token.substr(b, e - b + 1);
+				char *end = nullptr;
+				errno = 0;
+				const unsigned long parsed = std::strtoul(token.c_str(), &end, 0);
+				if (errno != 0 || end == token.c_str() || *end != '\0' || parsed > UINT32_MAX)
+					return false;
+				if (parsed != 0)
+					target.insert(static_cast<uint32_t>(parsed));
+			}
+			if (comma == std::string::npos)
+				break;
+			start = comma + 1;
+		}
+		return true;
+	};
 	if (!read_u32("LensPixelShaderHash", fresh.lens_pixel_shader_hash) ||
 		!read_u32("LensFirstIndex", fresh.lens_first_index) ||
 		!read_u32("LensIndexCount", fresh.lens_index_count) ||
-		!read_u32("CaptureExcludePixelShaderHash", fresh.capture_exclude_pixel_shader_hash)) {
+		!read_u32_set("CaptureExcludePixelShaderHash", fresh.capture_exclude_pixel_shader_hashes)) {
 		g.cfg = fresh;
 		g.config_loaded = false;
 		g.config_error = "LensOnly configuration is invalid";
 		show_notification(false, capture_failure_message(g.config_error));
 		return false;
+	}
+	// 排除组：CaptureExcludeGroups = Name|Enabled|hash,hash;Name2|Enabled2|hash,...（组间分号）。
+	if (const std::string *groups_value = find_config_value(entries, "CaptureExcludeGroups")) {
+		const std::string &all = *groups_value;
+		for (size_t gs = 0; ; ) {
+			const size_t group_end = all.find(';', gs);
+			const std::string group_text = trim_ascii(all.substr(gs,
+				group_end == std::string::npos ? std::string::npos : group_end - gs));
+			if (!group_text.empty()) {
+				const size_t first_bar = group_text.find('|');
+				const size_t second_bar = first_bar == std::string::npos ? std::string::npos :
+					group_text.find('|', first_bar + 1);
+				if (first_bar != std::string::npos && second_bar != std::string::npos) {
+					exclude_group grp;
+					grp.name = trim_ascii(group_text.substr(0, first_bar));
+					const std::string enabled_text = trim_ascii(group_text.substr(first_bar + 1, second_bar - first_bar - 1));
+					grp.enabled = enabled_text != "0" && enabled_text != "false" && enabled_text != "False";
+					const std::string hashes_text = group_text.substr(second_bar + 1);
+					for (size_t s = 0; ; ) {
+						const size_t comma = hashes_text.find(',', s);
+						const std::string token = trim_ascii(hashes_text.substr(s,
+							comma == std::string::npos ? std::string::npos : comma - s));
+						if (!token.empty()) {
+							char *end = nullptr;
+							const unsigned long parsed = std::strtoul(token.c_str(), &end, 0);
+							if (end != token.c_str() && end != nullptr && *end == '\0' &&
+								parsed <= UINT32_MAX && parsed != 0)
+								grp.hashes.insert(static_cast<uint32_t>(parsed));
+						}
+						if (comma == std::string::npos)
+							break;
+						s = comma + 1;
+					}
+					fresh.exclude_groups.push_back(std::move(grp));
+				}
+			}
+			if (group_end == std::string::npos)
+				break;
+			gs = group_end + 1;
+		}
 	}
 	g.cfg = fresh;
 
@@ -1128,6 +1343,7 @@ bool load_config() {
 	g.config_error.clear();
 	sync_output_path_input();
 	sync_file_naming_input();
+	g.exclude_groups_dirty = true;
 	return true;
 }
 
@@ -3309,8 +3525,7 @@ bool on_draw_indexed(command_list *cmd_list, uint32_t index_count, uint32_t inst
 	}
 	const bool configured = is_configured_shader_rule(hashes, index_count, first_index,
 		vertex_offset);
-	if (g.replay_capture_active && g.cfg.capture_exclude_pixel_shader_hash != 0 &&
-		hashes.pixel == g.cfg.capture_exclude_pixel_shader_hash) {
+	if (g.replay_capture_active && is_excluded_pixel_shader(hashes.pixel)) {
 		log_line("capture excluded pixel shader ps=%u vs=%u first=%u count=%u",
 			hashes.pixel, hashes.vertex, first_index, index_count);
 		return false;
@@ -3476,6 +3691,14 @@ bool on_draw(command_list *cmd_list, uint32_t vertex_count, uint32_t instance_co
 		if (dsv != nullptr) dsv->Release();
 		return false;
 	}
+	// 排除组同样作用于非索引导制路径（之前只查索引导制，场景特效可能从这里漏进）。
+	if (is_excluded_pixel_shader(hashes.pixel)) {
+		log_line("capture excluded nonindexed pixel shader ps=%u vs=%u", hashes.pixel, hashes.vertex);
+		if (blend != nullptr) blend->Release();
+		if (rtv != nullptr) rtv->Release();
+		if (dsv != nullptr) dsv->Release();
+		return false;
+	}
 	const bool configured = is_configured_nonindexed_rule(hashes, vertex_count, instance_count,
 		first_vertex, first_instance, rtv, dsv, blend);
 	if (configured || auto_learned) {
@@ -3606,13 +3829,12 @@ bool capture_game_image(effect_runtime *runtime, const char *stage) {
 // finish_effects 时机：ReShade 效果已渲染完、但 ReShade overlay（顶部灰横幅）、NS 通知
 // 横幅、Dalamud/MSI 等外部 overlay 都还没画到 backbuffer。这是能拿到的最干净的"玩家
 // 实际看到的游戏画面"，与捕获帧同帧同瞬间。
-void on_reshade_finish_effects(effect_runtime *runtime, command_list *, resource_view, resource_view) {
+void on_reshade_finish_effects(effect_runtime *, command_list *, resource_view, resource_view) {
+	// _Game.png 抓取已挪到 reshade_overlay（on_reshade_overlay 里的抓取）。finish_effects 在
+	// REST/Shader Toggler 环境下会被它手动 render_technique 额外提前触发，那时 capture_screenshot
+	// 读的 _back_buffer_resolved 还是上一帧残留（含面板），导致面板混进 _Game.png。
+	// 这里只重置标记，真正抓取留给 overlay（ImGui 栅格化前的干净画面）。
 	g.game_image_valid = false;
-	if (runtime == nullptr || !g.replay_capture_active)
-		return;
-	if (!g.cfg.save_game_image && !g.cfg.output_effect_transparent)
-		return;
-	capture_game_image(runtime, "finish_effects");
 }
 
 void on_reshade_reloaded_effects(effect_runtime *runtime) {
@@ -4580,6 +4802,27 @@ void on_settings_overlay(effect_runtime *runtime) {
 				"NS Alpha Capture - 输出选项已保存"));
 		}
 	}
+	// 屏蔽着色器组：捕获时排除这些着色器。每组一行：名字|开关(1/0)|hash,hash
+	if (g.exclude_groups_dirty) {
+		sync_exclude_groups_editor();
+		g.exclude_groups_dirty = false;
+	}
+	ImGui::Separator();
+	ImGui::TextUnformatted(text("Excluded shader groups", "屏蔽着色器组"));
+	ImGui::TextWrapped("%s", text(
+		"One group per line: name | enabled(1/0) | hash,hash. Matched shaders are skipped during capture. Set a group's flag to 0 if it eats something you want to keep.",
+		"每行一组：名字 | 开关(1/0) | hash,hash。捕获时跳过这些着色器。误伤时把该组开关改成 0。"));
+	ImGui::SetNextItemWidth(-1.0f);
+	ImGui::InputTextMultiline("##exclude_groups", g.exclude_groups_input.data(),
+		g.exclude_groups_input.size(), ImVec2(0.0f, 64.0f));
+	if (ImGui::Button(text("Apply excluded groups", "应用屏蔽组"))) {
+		if (apply_exclude_groups_editor())
+			show_notification(true, text("NS Alpha Capture - Excluded groups saved",
+				"NS Alpha Capture - 屏蔽组已保存"));
+		else
+			show_notification(false, capture_failure_message(text("Invalid excluded groups format",
+				"屏蔽组格式无效")));
+	}
 	if (g.hotkey_capture_target != 0)
 		ImGui::TextUnformatted(text("Esc cancels, Backspace clears", "Esc 取消，Backspace 清除"));
 	process_hotkey_capture(runtime);
@@ -4675,10 +4918,12 @@ void on_reshade_present(effect_runtime *runtime) {
 }
 
 void on_reshade_overlay(effect_runtime *runtime) {
-	// Keep a final fallback for runtimes that do not provide a usable present readback.
-	// Normally present_fallback already captured before external overlay addons run.
+	// 捕获帧在这里抓 _Game.png：ReShade effects 已渲染完，但所有 addon 的 ImGui 面板
+	// （NS 通知、Shader Toggler 等）还没栅格化进 backbuffer，抓到的是干净游戏画面。
+	// 不在 finish_effects 抓——REST/Shader Toggler 会在更早的 present 里手动 render_technique
+	// 额外触发 finish_effects，那时 _back_buffer_resolved 还是上一帧残留（含面板）。
 	if (g.replay_capture_active && !g.game_image_valid)
-		capture_game_image(runtime, "overlay_fallback");
+		capture_game_image(runtime, "overlay");
 	if (g.notification_message.empty() || GetTickCount64() >= g.notification_expires_at)
 		return;
 
