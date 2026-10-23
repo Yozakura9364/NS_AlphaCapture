@@ -85,7 +85,7 @@ struct config {
 	std::unordered_set<uint32_t> capture_exclude_pixel_shader_hashes;
 	// 流水线拍摄（FlowShootPlugin 等）的触发文件名：输出目录下该文件存在即视为
 	// 按下捕获热键，消费后删除。相对名按输出目录解析，绝对路径亦可；0 关闭。
-	std::string trigger_file = ".ns-trigger";
+	std::string trigger_file = ".ns-trigger-{PID}";
 	// 命名屏蔽组（可独立开关）。
 	std::vector<exclude_group> exclude_groups;
 };
@@ -1158,6 +1158,13 @@ bool load_config() {
 	if (const std::string *trigger_value = find_config_value(entries, "TriggerFile")) {
 		const std::string trimmed = trim_ascii(*trigger_value);
 		fresh.trigger_file = (trimmed == "0") ? std::string() : trimmed;
+	}
+	// {PID} 占位符 → 当前进程号：多开客户端时各进程只消费自己的触发文件，天然按进程隔离
+	{
+		const std::string token = "{PID}";
+		auto pos = fresh.trigger_file.find(token);
+		if (pos != std::string::npos)
+			fresh.trigger_file.replace(pos, token.size(), std::to_string(GetCurrentProcessId()));
 	}
 	const auto read_bool = [&entries](const char *name, bool &target) {
 		if (const std::string *value = find_config_value(entries, name))
