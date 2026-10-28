@@ -557,8 +557,7 @@ bool save_hotkey(const char *key_name_value, const char *modifiers_name,
 
 bool save_output_selection(bool output_black, bool output_white, bool output_transparent,
 	bool save_game_image, bool output_effect_transparent) {
-	if (!output_black && !output_white && !output_transparent)
-		return false;
+	// 2026-10-25:允许全关(用户可只开游戏画面等),不再拒绝保存
 	FILE *file = nullptr;
 	if (_wfopen_s(&file, g.config_path.c_str(), L"rb") != 0 || file == nullptr)
 		return false;
@@ -1191,8 +1190,7 @@ bool load_config() {
 				fresh.file_naming = trimmed;
 		}
 	}
-	if (!fresh.output_black && !fresh.output_white && !fresh.output_transparent)
-		fresh.output_transparent = true;
+	// 2026-10-25 用户口径:透明图可选,全关不再强制打开
 	if (const std::string *auto_match_value = find_config_value(entries, "AutoMatch"))
 		fresh.auto_match = *auto_match_value == "1" || *auto_match_value == "true" ||
 			*auto_match_value == "TRUE";
@@ -4819,10 +4817,8 @@ void on_settings_overlay(effect_runtime *runtime) {
 	}
 	ImGui::PopStyleVar(2);
 	if (output_changed) {
-		if (!output_black && !output_white && !output_transparent) {
-			show_notification(false, capture_failure_message(
-				text("select at least one output", "请至少选择一种输出")));
-		} else if (!save_output_selection(output_black, output_white, output_transparent,
+		{
+			if (!save_output_selection(output_black, output_white, output_transparent,
 				save_game_image, output_effect_transparent)) {
 			show_notification(false, capture_failure_message(
 				text("could not save output selection", "无法保存输出选项")));
