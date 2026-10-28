@@ -28,3 +28,5 @@ NS_PipelineProbe_color-pass-capture.ini
 *.user
 Thumbs.db
 Desktop.ini
+NS_AlphaCapture.obj
+rules-unit-test.obj

@@ -4817,8 +4817,7 @@ void on_settings_overlay(effect_runtime *runtime) {
 	}
 	ImGui::PopStyleVar(2);
 	if (output_changed) {
-		{
-			if (!save_output_selection(output_black, output_white, output_transparent,
+		if (!save_output_selection(output_black, output_white, output_transparent,
 				save_game_image, output_effect_transparent)) {
 			show_notification(false, capture_failure_message(
 				text("could not save output selection", "无法保存输出选项")));
