@@ -19,8 +19,7 @@ test('capture output and runtime log are routed outside the game directory', () 
   const source = read('./NS_AlphaCapture.cpp')
 
   assert.match(config, /^OutputDirectory=$/m)
-  assert.match(source, /read_utf8_capture_config\(g\.config_path, entries, error\)/)
-  assert.match(source, /_wfopen_s\([^\n]*path\.c_str\(\), L"rb"\)/)
+  assert.match(source, /_wfopen_s\([^\n]*g\.config_path\.c_str\(\), L"rb"\)/)
   assert.match(source, /MultiByteToWideChar\(CP_UTF8, MB_ERR_INVALID_CHARS/)
   assert.doesNotMatch(source, /GetPrivateProfileString[AW]/)
   assert.match(source, /g\.log_path = base \+ L"\\\\NS_AlphaCapture\.log"/)
@@ -204,7 +203,7 @@ test('hunting offers deterministic navigation and transient preview only', () =>
   assert.match(source, /text\("Mark", "标记"\)/)
   assert.match(source, /text\("Add candidate", "加入候选"\)/)
   assert.match(source, /rule\.enabled = false/)
-  assert.match(source, /preview_toggle_isolation\(g\.preview, current,\s*capturing\(\)\)/)
+  assert.match(source, /preview_toggle_isolation\(g\.preview, current,\s*g\.replay_capture_active\)/)
   assert.match(rules, /preview_exit/)
   assert.match(rules, /preview = preview_state\{\}/)
   assert.match(rules, /if \(capture_active \|\| pixel == 0\)\s*return false/)
@@ -247,8 +246,8 @@ test('transient isolation combines selected indexed and non-indexed shaders duri
     /!g\.replay_capture_active &&\s*ns_alpha_rules::preview_hides_nonindexed_draw/)
   assert.ok(nonindexedCallback.indexOf('preview_hides_nonindexed_draw(') <
     nonindexedCallback.indexOf('if (!g.replay_capture_active)'))
-  assert.match(source, /preview_toggle_isolation\(g\.preview, current,\s*capturing\(\)\)/)
-  assert.match(source, /preview_toggle_isolation\(g\.preview, candidate\.pixel,\s*capturing\(\)\)/)
+  assert.match(source, /preview_toggle_isolation\(g\.preview, current,\s*g\.replay_capture_active\)/)
+  assert.match(source, /preview_toggle_isolation\(g\.preview, candidate\.pixel,\s*g\.replay_capture_active\)/)
 })
 
 test('shader groups use Shader Toggler key packing and full-width shortcut bars', () => {
@@ -690,8 +689,8 @@ test('stable build identifies the author and contains no lighting experiment cha
   assert.match(resource, /VALUE "ProductName", "NS Alpha Capture"/)
   assert.match(resource, /VALUE "CompanyName", "Nightingale Silence"/)
   assert.match(resource, /VALUE "FileDescription", "Transparent RGBA capture addon for FINAL FANTASY XIV"/)
-  assert.match(resource, /FILEVERSION 0,4,1,0/)
-  assert.match(resource, /PRODUCTVERSION 0,4,1,0/)
+  assert.match(resource, /FILEVERSION 0,3,7,0/)
+  assert.match(resource, /PRODUCTVERSION 0,3,7,0/)
   assert.match(build, /rc \/nologo \/fo NS_AlphaCapture\.res NS_AlphaCapture\.rc/)
   assert.match(build, /NS_AlphaCapture\.cpp NS_AlphaCapture\.res/)
   assert.doesNotMatch(source, /Author: Nightingale Silence|作者：Nightingale Silence/)
@@ -1074,11 +1073,8 @@ test('configured scene-effect pixel shaders (water, clouds, fog) are excluded on
   const indexed = source.match(/bool on_draw_indexed\([^]*?\n\}/)?.[0] ?? ''
   const nonindexed = source.match(/bool on_draw\([^]*?\n\}/)?.[0] ?? ''
 
-  // The distributed INI contains disabled Fog and Chara groups. User profiles may add Scene.
-  const groups = config.match(/^CaptureExcludeGroups=(.+)$/m)?.[1].split(';') ?? []
-  assert.deepEqual(groups.map(group => group.split('|').slice(0, 2)), [['Fog', '0'], ['Chara', '0']])
-  for (const group of groups)
-    assert.match(group, /^[^|]+\|[01]\|0x[0-9A-F]{8}(,0x[0-9A-F]{8})*$/i)
+  // 排除组：ini 单键 CaptureExcludeGroups = Name|Enabled|hash,hash;...（Scene 组含水面 0xD24A3428）
+  assert.match(config, /^CaptureExcludeGroups=Scene\|1\|0xD24A3428/m)
   // 单列表机制保留（向后兼容旧 ini）
   assert.match(source, /read_u32_set\("CaptureExcludePixelShaderHash", fresh\.capture_exclude_pixel_shader_hashes\)/)
   assert.match(source, /CaptureExcludeGroups/)
@@ -1092,70 +1088,4 @@ test('configured scene-effect pixel shaders (water, clouds, fog) are excluded on
   assert.match(indexed, /capture excluded pixel shader/)
   assert.match(indexed, /return false/)
   assert.match(nonindexed, /is_excluded_pixel_shader\(hashes\.pixel\)/)
-})
-
-test('profiles preserve the base INI and share triggers and capture shortcuts', () => {
-  const src = read('./NS_AlphaCapture.cpp')
-  for (const key of ['CaptureKey', 'ReloadKey', 'TriggerFile', 'OutputDirectory'])
-    assert.ok(src.includes('common, "' + key + '"'))
-  for (const key of ['CaptureMode', 'DepthNear', 'DepthFar', 'CaptureExcludeGroups'])
-    assert.ok(src.includes('find_config_value(entries, "' + key + '")'))
-  assert.match(src, /save_rule_groups_file\(g\.config_path/)
-  assert.match(src, /ns_capture::write\(ns_capture::profile_path\(g\.profiles_dir, name\), bytes, false\)/)
-  assert.match(src, /if \(!load_config\(\)\) \{\s*g\.config_path = previous_path;/)
-  assert.match(src, /return g\.replay_capture_active \|\| g\.furniture_runtime != nullptr/)
-})
-
-test('numbered profiles are separate from mode switches and can be used without creating files', () => {
-  const source = read('./NS_AlphaCapture.cpp')
-  const tabs = source.match(/void draw_profile_tabs\([^]*?\n\}/)?.[0] ?? ''
-  const settings = source.match(/void draw_capture_profiles\([^]*?\n\}/)?.[0] ?? ''
-  const slot = source.match(/void open_profile_slot\([^]*?\n\}/)?.[0] ?? ''
-  assert.match(tabs, /slots\{L"", second_profile\}/)
-  assert.match(tabs, /ImGuiWindowFlags_HorizontalScrollbar/)
-  assert.match(tabs, /EndChild\(\);[^]*Button\("\+##add_profile"/)
-  assert.match(tabs, /BeginPopup\("##new_profile"\)[^]*InputText\("##profile_name"/)
-  assert.match(slot, /name == second_profile[^]*create_profile\(runtime, true\)/)
-  assert.match(settings, /save_mode\(mode\)/)
-  assert.doesNotMatch(settings, /create_profile\(|InputTextWithHint/)
-  assert.match(source, /No files will be saved/)
-})
-
-test('furniture requires matching depth in the current frame, uses scene RGB and publishes Final last', () => {
-  const src = read('./NS_AlphaCapture.cpp')
-  const arm = src.match(/bool arm_furniture\([^]*?\n\}/)?.[0] ?? ''
-  assert.match(arm, /begin_native_depth\(runtime\)/)
-  assert.doesNotMatch(arm, /get_effects_state|find_technique|set_effects_state/)
-  assert.doesNotMatch(src, /NS_FurnitureCapture|NS_FurnitureDepth|Generic Depth/)
-  assert.match(src, /register_event<reshade::addon_event::clear_depth_stencil_view>/)
-  assert.match(src, /g\.native_depth\.draw\(context, index_count\)/)
-  assert.match(src, /g\.native_depth\.draw\(context, vertex_count\)/)
-  assert.match(src, /g\.native_depth\.before_clear/)
-  assert.match(src, /g\.depth_preview && g\.preview_view && !capturing\(\)/)
-  assert.match(src, /GetBackgroundDrawList\(\)->AddImage/)
-  assert.match(src, /if \(!g\.cfg\.mode\.furniture\)\s*g\.replay_capture_active = true/)
-  const save = src.match(/bool capture_furniture_outputs\([^]*?\n\}/)?.[0] ?? ''
-  assert.match(save, /!g\.game_image_valid/)
-  assert.match(save, /cutout = g\.game_image/)
-  assert.match(save, /if \(!read_furniture_mask\(cutout, kept\)\)\s*return false/)
-  assert.doesNotMatch(save, /replay_frame_has_draws|read_replay_rgba32f/)
-  assert.ok(save.indexOf('_Game.png') < save.indexOf('L"_Final.png"'))
-  assert.match(save, /MoveFileExW/)
-  assert.match(src, /image.width != g.native_width \|\| image.height != g.native_height/)
-  assert.match(src, /g\.native_depth\.read\(image.width, image.height, depth\)/)
-  assert.doesNotMatch(read('./scripts/publish-release.ps1'), /NS_FurnitureCapture\.fx/)
-  assert.match(read('./build.cmd'), /native-depth-test\.exe/)
-})
-
-test('exclusions and shader hunting adapt to long text and scaled fonts', () => {
-  const src = read('./NS_AlphaCapture.cpp')
-  assert.match(src, /Checkbox\("##exclude", &enabled\)/)
-  assert.match(src, /lines \* ImGui::GetTextLineHeightWithSpacing\(\)/)
-  assert.match(src, /ImGuiInputTextFlags_CallbackResize, resize_text_buffer/)
-  const hunt = src.match(/void draw_hunting_window\([^]*?\n\}/)?.[0] ?? ''
-  for (const flag of ['ScrollX', 'Resizable', 'SizingFixedFit'])
-    assert.ok(hunt.includes('ImGuiTableFlags_' + flag))
-  assert.match(hunt, /CalcTextSize\("0xFFFFFFFF/)
-  assert.match(hunt, /SetClipboardText\(details\.c_str\(\)\)/)
-  assert.equal((hunt.match(/draw_shader_hash\(/g) ?? []).length, 4)
 })

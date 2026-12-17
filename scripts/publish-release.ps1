@@ -119,7 +119,7 @@ if ($PSCmdlet.ShouldProcess($releaseAddon, 'copy the user-tested addon')) {
     }
 }
 
-$versionText = "NS Alpha Capture $Version`nTarget: ReShade / FFXIV DX11`n"
+$versionText = "NS Alpha Capture $Version`nVerified with ReShade 6.3.3.0 / FFXIV DX11 / addon API 14`n"
 if ($PSCmdlet.ShouldProcess($versionPath, "write version $Version")) {
     [System.IO.File]::WriteAllText($versionPath, $versionText, $utf8NoBom)
 }
@@ -188,13 +188,11 @@ if (Test-Path -LiteralPath $zipPath -PathType Leaf) {
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $archive = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
     try {
-        $actualZipEntries = @($archive.Entries | ForEach-Object { $_.FullName.Replace('\', '/') } | Sort-Object)
-        if (($actualZipEntries -join '|') -ne ((($expectedZipEntries -replace '\\','/') | Sort-Object) -join '|')) {
-            throw "Release ZIP entries differ from the expected file list."
+        $actualZipEntries = @($archive.Entries | ForEach-Object { $_.FullName })
+        if (($actualZipEntries -join '|') -ne ($expectedZipEntries -join '|')) {
+            throw "Release ZIP entries differ from the fixed six-file contract."
         }
-        $zipDllEntry = $archive.Entries | Where-Object {
-            $_.FullName.Replace('\', '/') -ceq 'reshade-addons/NS_AlphaCapture.addon64'
-        } | Select-Object -First 1
+        $zipDllEntry = $archive.GetEntry('reshade-addons\NS_AlphaCapture.addon64')
         if ($null -eq $zipDllEntry) {
             throw 'Release ZIP does not contain the addon.'
         }
