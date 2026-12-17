@@ -33,6 +33,7 @@
 #include "NS_Hotkey.hpp"
 #include "shader_rules.hpp"
 #include "capture_profiles.hpp"
+#include "native_depth.hpp"
 
 #pragma comment(lib, "shell32.lib")
 
@@ -213,13 +214,16 @@ struct state {
 	std::wstring base_config_path, profiles_dir, active_profile;
 	std::vector<std::wstring> profiles;
 	std::array<char, 192> profile_name{};
+	bool reveal_profile = true;
 	bool depth_preview = false;
 	bool depth_dirty = false;
 	ns_capture::settings saved_mode;
 	effect_runtime *furniture_runtime = nullptr;
-	effect_technique furniture_technique{};
-	bool depth_rendered = false;
-	bool depth_ready = false;
+	ns_capture::depth_frame native_depth;
+	UINT native_width = 0, native_height = 0;
+	ULONGLONG next_preview = 0;
+	bool preview_missing = false;
+	ComPtr<ID3D11ShaderResourceView> preview_view;
 	std::wstring reshade_ini_path;
 	std::wstring default_output_dir;
 	std::wstring log_path;
@@ -2834,100 +2838,102 @@ bool capture_lens_effect_outputs(effect_runtime *runtime, const std::wstring &pr
 	return true;
 }
 
-constexpr char furniture_fx[] = "NS_FurnitureCapture.fx";
-
 bool capturing() {
 	return g.replay_capture_active || g.furniture_runtime != nullptr;
 }
 
-bool sync_depth_preview(effect_runtime *runtime, bool preview) {
-	if (!runtime)
+bool begin_native_depth(effect_runtime *runtime) {
+	if (!runtime || runtime->get_device()->get_api() != device_api::d3d11)
 		return false;
-	const auto enabled = runtime->find_uniform_variable(furniture_fx, "NS_FurniturePreview");
-	const auto near_var = runtime->find_uniform_variable(furniture_fx, "NS_FurnitureNear");
-	const auto far_var = runtime->find_uniform_variable(furniture_fx, "NS_FurnitureFar");
-	if (enabled == 0 || near_var == 0 || far_var == 0)
-		return false;
-	runtime->set_uniform_value_float(near_var, &g.cfg.mode.near_depth, 1);
-	runtime->set_uniform_value_float(far_var, &g.cfg.mode.far_depth, 1);
-	runtime->set_uniform_value_bool(enabled, &preview, 1);
-	bool actual = !preview;
-	runtime->get_uniform_value_bool(enabled, &actual, 1);
-	return actual == preview;
+	uint32_t w = 0, h = 0;
+	runtime->get_screenshot_width_and_height(&w, &h);
+	g.native_depth.begin(w, h);
+	g.native_width = w;
+	g.native_height = h;
+	return w != 0 && h != 0;
 }
 
 bool arm_furniture(effect_runtime *runtime) {
-	if (!runtime || runtime->get_device()->get_api() != device_api::d3d11 ||
-		!runtime->get_effects_state())
-		return capture_failure(text("Enable ReShade effects (DX11)", "请启用 ReShade 效果（DX11）"));
-	const auto technique = runtime->find_technique(furniture_fx, "NS_FurnitureCapture");
-	if (technique == 0 || !runtime->get_technique_state(technique) || !sync_depth_preview(runtime, false))
-		return capture_failure(text("Enable NS_FurnitureCapture.fx and Generic Depth",
-			"请启用 NS_FurnitureCapture.fx 和 Generic Depth"));
 	if (!g.cfg.mode.valid())
 		return capture_failure(text("Invalid depth range", "深度范围无效"));
-	if (g.preview.active)
-		ns_alpha_rules::preview_exit(g.preview);
+	if (!begin_native_depth(runtime))
+		return capture_failure(text("No DX11 frame available", "当前没有可用的 DX11 画面"));
+	ns_alpha_rules::preview_exit(g.preview);
 	g.furniture_runtime = runtime;
-	g.furniture_technique = technique;
-	g.depth_ready = g.depth_rendered = false;
 	return true;
 }
 
-void on_render_technique(effect_runtime *runtime, effect_technique technique,
-	command_list *, resource_view, resource_view) {
-	if (g.furniture_runtime == runtime && technique == g.furniture_technique)
-		g.depth_rendered = true;
+bool on_clear_scene_depth(command_list *cmd, resource_view view, const float *depth,
+	const uint8_t *, uint32_t rect_count, const rect *) {
+	if (g.native_depth.active() && cmd && depth && view.handle && !rect_count && !g_replay_depth)
+		g.native_depth.before_clear(reinterpret_cast<ID3D11DeviceContext *>(cmd->get_native()),
+			reinterpret_cast<ID3D11DepthStencilView *>(view.handle));
+	return false;
 }
 
-bool read_furniture_mask(effect_runtime *runtime, rgba_image &image, size_t &kept) {
-	const auto variable = runtime->find_texture_variable(furniture_fx, "NS_FurnitureDepth");
-	resource_view srv{};
-	if (variable != 0)
-		runtime->get_texture_binding(variable, &srv, nullptr);
-	if (srv == 0)
-		return capture_failure(text("Furniture depth is unavailable", "家具深度纹理不可用"));
-	auto *view = reinterpret_cast<ID3D11ShaderResourceView *>(srv.handle);
-	D3D11_SHADER_RESOURCE_VIEW_DESC view_desc{};
-	view->GetDesc(&view_desc);
-	ComPtr<ID3D11Resource> resource;
-	view->GetResource(&resource);
-	ComPtr<ID3D11Texture2D> source;
-	if (!resource || FAILED(resource.As(&source)) || view_desc.Format != DXGI_FORMAT_R32_FLOAT)
-		return capture_failure(text("Expected R32F depth texture", "需要 R32F 深度纹理"));
-	D3D11_TEXTURE2D_DESC desc{};
-	source->GetDesc(&desc);
-	if (desc.Width != image.width || desc.Height != image.height || desc.SampleDesc.Count != 1 ||
-		desc.ArraySize != 1 || desc.MipLevels != 1)
-		return capture_failure(text("Color and depth sizes differ", "颜色与深度纹理尺寸不匹配"));
-	ComPtr<ID3D11Device> device;
-	source->GetDevice(&device);
-	desc.Usage = D3D11_USAGE_STAGING;
-	desc.BindFlags = desc.MiscFlags = 0;
-	desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-	ComPtr<ID3D11Texture2D> staging;
-	if (FAILED(device->CreateTexture2D(&desc, nullptr, &staging)))
-		return capture_failure("Cannot create furniture depth staging texture");
-	ComPtr<ID3D11DeviceContext> context;
-	device->GetImmediateContext(&context);
-	context->CopyResource(staging.Get(), source.Get());
-	D3D11_MAPPED_SUBRESOURCE mapped{};
-	if (FAILED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)))
-		return capture_failure("Cannot map furniture depth texture");
-	const bool ok = ns_capture::mask_frame(g.cfg.mode, mapped.pData, mapped.RowPitch,
-		image.width, image.height, image.pixels, kept);
-	context->Unmap(staging.Get(), 0);
-	return ok || capture_failure(text("Invalid, empty or full mask. Check Generic Depth and range",
-		"蒙版无效、全黑或全白，请检查 Generic Depth 和深度范围"));
+bool read_furniture_mask(rgba_image &image, size_t &kept) {
+	std::vector<float> depth;
+	if (image.width != g.native_width || image.height != g.native_height ||
+		!g.native_depth.read(image.width, image.height, depth))
+		return capture_failure(text("No matching DX11 scene depth this frame", "本帧没有匹配的游戏场景深度"));
+	if (!ns_capture::mask_frame(g.cfg.mode, depth.data(), image.width * sizeof(float),
+		image.width, image.height, image.pixels, kept))
+		return capture_failure(text("Empty or full mask. Adjust the depth range.",
+			"蒙版全黑或全白，请调整深度范围。"));
+	return true;
+}
+
+bool sync_depth_preview(effect_runtime *runtime, bool preview) {
+	g.next_preview = 0;
+	return !preview || (runtime && runtime->get_device()->get_api() == device_api::d3d11);
+}
+
+// A reduced preview belongs to the addon overlay only. Never draw it on
+// the capture frame, and never reuse preview depth for a real screenshot.
+void update_native_preview(effect_runtime *runtime) {
+	if (!g.cfg.mode.furniture || !g.depth_preview || !runtime) {
+		g.native_depth = {};
+		g.preview_view.Reset();
+		g.preview_missing = false;
+		return;
+	}
+	if (g.native_depth.active()) {
+		const UINT w = std::min(g.native_width, 960u);
+		const UINT h = std::max(1u, UINT(uint64_t(g.native_height) * w / g.native_width));
+		std::vector<float> depth;
+		g.preview_view.Reset();
+		if (g.native_depth.read(w, h, depth)) {
+			std::vector<uint32_t> pixels(depth.size());
+			for (size_t i = 0; i < depth.size(); ++i)
+				pixels[i] = g.cfg.mode.contains(depth[i]) ? 0xffffffffu : 0xff000000u;
+			auto *device = reinterpret_cast<ID3D11Device *>(runtime->get_device()->get_native());
+			D3D11_TEXTURE2D_DESC desc{};
+			desc.Width = w;
+			desc.Height = h;
+			desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
+			desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+			desc.Usage = D3D11_USAGE_IMMUTABLE;
+			desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+			D3D11_SUBRESOURCE_DATA data{pixels.data(), w * 4, 0};
+			ComPtr<ID3D11Texture2D> texture;
+			if (SUCCEEDED(device->CreateTexture2D(&desc, &data, &texture)))
+				device->CreateShaderResourceView(texture.Get(), nullptr, &g.preview_view);
+		}
+		g.preview_missing = !g.preview_view;
+	}
+	const auto now = GetTickCount64();
+	if (now >= g.next_preview) {
+		begin_native_depth(runtime);
+		g.next_preview = now + 150;
+	}
 }
 
 bool capture_furniture_outputs(effect_runtime *runtime) {
-	if (!g.depth_ready || !g.game_image_valid)
-		return capture_failure(text("No matching color/depth frame. Check NS_FurnitureCapture",
-			"未取得同帧颜色和深度，请检查 NS_FurnitureCapture"));
+	if (!g.game_image_valid)
+		return capture_failure(text("Cannot read the game frame", "未能读取游戏画面"));
 	rgba_image cutout = g.game_image;
 	size_t kept = 0;
-	if (!read_furniture_mask(runtime, cutout, kept))
+	if (!read_furniture_mask(cutout, kept))
 		return false;
 	if (!ensure_output_directory())
 		return capture_failure(text("Cannot create output directory", "无法创建输出目录"));
@@ -3608,6 +3614,8 @@ bool on_draw_indexed(command_list *cmd_list, uint32_t index_count, uint32_t inst
 		vertex_offset, first_instance };
 	ID3D11DeviceContext *context = reinterpret_cast<ID3D11DeviceContext *>(
 		cmd_list->get_native());
+	if (g.native_depth.active())
+		g.native_depth.draw(context, index_count);
 	record_shader_candidate(context, hashes, arguments);
 	if (g.replay_capture_active && g.lens_probe_draw_count < 128) {
 		log_line("capture indexed probe ps=%u vs=%u first=%u count=%u vertex_offset=%d",
@@ -3785,6 +3793,8 @@ bool on_draw(command_list *cmd_list, uint32_t vertex_count, uint32_t instance_co
 	const shader_hashes hashes = current_shader_hashes(cmd_list);
 	uint32_t target_width = 0;
 	uint32_t target_height = 0;
+	if (g.native_depth.active())
+		g.native_depth.draw(context, vertex_count);
 	const bool auto_shape = g.cfg.auto_highlight &&
 		is_auto_highlight_shape(vertex_count, instance_count, first_vertex, first_instance,
 			rtv, dsv, blend, &target_width, &target_height);
@@ -3886,8 +3896,6 @@ void update_replay_texture_bindings(effect_runtime *runtime) {
 }
 
 void on_reshade_begin_effects(effect_runtime *runtime, command_list *, resource_view, resource_view) {
-	if (runtime == g.furniture_runtime)
-		g.depth_rendered = g.depth_ready = false;
 	update_replay_texture_bindings(runtime);
 }
 
@@ -3950,11 +3958,7 @@ bool capture_game_image(effect_runtime *runtime, const char *stage) {
 // finish_effects 时机：ReShade 效果已渲染完、但 ReShade overlay（顶部灰横幅）、NS 通知
 // 横幅、Dalamud/MSI 等外部 overlay 都还没画到 backbuffer。这是能拿到的最干净的"玩家
 // 实际看到的游戏画面"，与捕获帧同帧同瞬间。
-void on_reshade_finish_effects(effect_runtime *runtime, command_list *, resource_view, resource_view) {
-	if (runtime == g.furniture_runtime) {
-		g.depth_ready = g.depth_rendered;
-		g.depth_rendered = false;
-	}
+void on_reshade_finish_effects(effect_runtime *, command_list *, resource_view, resource_view) {
 	// _Game.png 抓取已挪到 reshade_overlay（on_reshade_overlay 里的抓取）。finish_effects 在
 	// REST/Shader Toggler 环境下会被它手动 render_technique 额外提前触发，那时 capture_screenshot
 	// 读的 _back_buffer_resolved 还是上一帧残留（含面板），导致面板混进 _Game.png。
@@ -3963,11 +3967,6 @@ void on_reshade_finish_effects(effect_runtime *runtime, command_list *, resource
 }
 
 void on_reshade_reloaded_effects(effect_runtime *runtime) {
-	if (runtime == g.furniture_runtime) {
-		g.furniture_technique = {};
-		g.depth_ready = g.depth_rendered = false;
-	}
-	g.depth_preview = false;
 	// effects 重载后 technique handle 失效，禁用状态由 ReShade 重置，直接清空记录。
 	g.screenshot_hidden_techniques.clear();
 	update_replay_texture_bindings(runtime);
@@ -4918,24 +4917,22 @@ bool select_profile(effect_runtime *runtime, const std::wstring &name) {
 		return capture_failure(text("Cannot save profile selection", "无法保存配置选择"));
 	}
 	g.active_profile = name;
+	g.reveal_profile = true;
 	g.profile_name.fill(0);
 	show_notification(true, text("Capture profile loaded", "拍摄配置已载入"));
 	return true;
 }
 
-void create_profile(effect_runtime *runtime, bool furniture) {
+bool create_profile(effect_runtime *runtime, bool furniture) {
 	std::wstring name;
 	const auto input = trim_ascii(g.profile_name.data());
-	if (!utf8_to_wide(input.empty() && furniture ? text("Furniture", "家具") : input, name) ||
-		!ns_capture::valid_name(name)) {
-		capture_failure(text("Use a name of 1-48 characters without path symbols or #",
+	if (!utf8_to_wide(input, name) || !ns_capture::valid_name(name))
+		return capture_failure(text("Use a name of 1-48 characters without path symbols or #",
 			"请输入 1 至 48 字的配置名，不能包含路径符号或 #"));
-		return;
-	}
-	if (!CreateDirectoryW(g.profiles_dir.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) {
-		capture_failure(text("Cannot create profiles directory", "无法创建配置目录"));
-		return;
-	}
+	if (name == L"配置1" || (!furniture && name == L"配置2"))
+		return capture_failure(text("This profile number is already in use", "该配置编号已占用"));
+	if (!CreateDirectoryW(g.profiles_dir.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS)
+		return capture_failure(text("Cannot create profiles directory", "无法创建配置目录"));
 	// A new furniture profile inherits the default file but always produces _Final.
 	// A copy inherits the current saved rules and the visible depth range.
 	std::string bytes;
@@ -4949,64 +4946,176 @@ void create_profile(effect_runtime *runtime, bool furniture) {
 			!set_capture_ini_value(bytes, "OutputBlack", "0") ||
 			!set_capture_ini_value(bytes, "OutputWhite", "0"))) ||
 		!ns_capture::write(ns_capture::profile_path(g.profiles_dir, name), bytes, false)) {
-		capture_failure(text("Name already used or profile cannot be saved", "配置重名或无法保存"));
-		return;
+		return capture_failure(text("Name already used or profile cannot be saved", "配置重名或无法保存"));
 	}
 	g.profiles = ns_capture::list(g.profiles_dir);
+	return select_profile(runtime, name);
+}
+
+// The original INI is slot 1. Opening the panel or switching modes never
+// materializes slot 2; only an explicit selection creates that separate file.
+constexpr wchar_t second_profile[] = L"配置2";
+
+std::wstring next_profile_name() {
+	for (size_t i = 3; ; ++i) {
+		const std::wstring name = L"配置" + std::to_wstring(i);
+		if (std::find(g.profiles.begin(), g.profiles.end(), name) == g.profiles.end())
+			return name;
+	}
+}
+
+bool numbered_profile(const std::wstring &name) {
+	return name.size() > 2 && name.compare(0, 2, L"配置") == 0 &&
+		name.find_first_not_of(L"0123456789", 2) == std::wstring::npos;
+}
+
+std::string profile_label(const std::wstring &name) {
+	if (name.empty())
+		return text("Profile 1", "配置1");
+	std::string label;
+	wide_to_utf8(name, label);
+	if (name == L"配置1")
+		return label + text(" (custom)", "（自定义）");
+	if (!g.locale_zh && numbered_profile(name))
+		return "Profile " + label.substr(std::strlen("配置"));
+	return label;
+}
+
+void open_profile_slot(effect_runtime *runtime, const std::wstring &name) {
+	if (name == g.active_profile)
+		return;
+	if (name == second_profile &&
+		std::find(g.profiles.begin(), g.profiles.end(), name) == g.profiles.end()) {
+		// Another client may have created this profile since startup.
+		g.profiles = ns_capture::list(g.profiles_dir);
+		if (std::find(g.profiles.begin(), g.profiles.end(), name) == g.profiles.end()) {
+			strcpy_s(g.profile_name.data(), g.profile_name.size(), "配置2");
+			create_profile(runtime, true);
+			return;
+		}
+	}
 	select_profile(runtime, name);
 }
 
+void draw_profile_tabs(effect_runtime *runtime) {
+	std::vector<std::wstring> slots{L"", second_profile};
+	for (const auto &name : g.profiles)
+		if (name != second_profile)
+			slots.push_back(name);
+	std::stable_sort(slots.begin() + 2, slots.end(), [](const auto &a, const auto &b) {
+		const bool first = numbered_profile(a), second = numbered_profile(b);
+		if (first != second)
+			return first;
+		return first && a.size() != b.size() ? a.size() < b.size() : a < b;
+	});
+
+	const auto &style = ImGui::GetStyle();
+	const float spacing = style.ItemSpacing.x;
+	const float height = ImGui::GetFrameHeight();
+	const float width = std::max(height, ImGui::GetContentRegionAvail().x - spacing - height);
+	const float min_width = ImGui::CalcTextSize(text("Profile 2", "配置2")).x + style.FramePadding.x * 4;
+	const float tab_width = std::max(min_width, std::floor((width + spacing) / slots.size()) - spacing);
+	const bool scroll = (tab_width + spacing) * slots.size() > width + spacing;
+	size_t requested = slots.size();
+	if (ImGui::BeginChild("##profiles", ImVec2(width, height + (scroll ? style.ScrollbarSize : 0.0f)),
+		0, ImGuiWindowFlags_HorizontalScrollbar | ImGuiWindowFlags_NoNavFocus)) {
+		for (size_t i = 0; i < slots.size(); ++i) {
+			if (i)
+				ImGui::SameLine();
+			const bool active = slots[i] == g.active_profile;
+			const auto label = profile_label(slots[i]);
+			ImGui::PushID(static_cast<int>(i));
+			ImGui::PushStyleColor(ImGuiCol_Button,
+				ImGui::GetStyleColorVec4(active ? ImGuiCol_ButtonActive : ImGuiCol_FrameBg));
+			if (ImGui::Button(label.c_str(), ImVec2(tab_width, height)))
+				requested = i;
+			ImGui::PopStyleColor();
+			if (active) {
+				const auto left = ImGui::GetItemRectMin();
+				const auto right = ImGui::GetItemRectMax();
+				ImGui::GetWindowDrawList()->AddLine(ImVec2(left.x, right.y - 1), ImVec2(right.x, right.y - 1),
+					ImGui::GetColorU32(ImGuiCol_CheckMark), 2.0f);
+				if (g.reveal_profile) {
+					if (scroll)
+						ImGui::SetScrollHereX();
+					g.reveal_profile = false;
+				}
+			}
+			if (ImGui::IsItemHovered()) {
+				if (i == 0)
+					ImGui::SetTooltip("%s", text("Your original settings", "沿用原来的拍摄设置"));
+				else if (i == 1 && std::find(g.profiles.begin(), g.profiles.end(), second_profile) == g.profiles.end())
+					ImGui::SetTooltip("%s", text("Start a separate furniture profile", "首次点击创建独立的家具配置"));
+				else
+					ImGui::SetTooltip("%s", label.c_str());
+			}
+			ImGui::PopID();
+		}
+	}
+	ImGui::EndChild();
+	if (requested < slots.size())
+		open_profile_slot(runtime, slots[requested]);
+	ImGui::SameLine();
+	if (ImGui::Button("+##add_profile", ImVec2(height, height))) {
+		std::string initial;
+		wide_to_utf8(next_profile_name(), initial);
+		strcpy_s(g.profile_name.data(), g.profile_name.size(), initial.c_str());
+		ImGui::OpenPopup("##new_profile");
+	}
+	if (ImGui::IsItemHovered())
+		ImGui::SetTooltip("%s", text("Copy current profile", "复制当前配置为新配置"));
+	if (ImGui::BeginPopup("##new_profile")) {
+		ImGui::TextUnformatted(text("New profile", "新建配置"));
+		if (ImGui::IsWindowAppearing())
+			ImGui::SetKeyboardFocusHere();
+		ImGui::SetNextItemWidth(13 * ImGui::GetFontSize());
+		const bool enter = ImGui::InputText("##profile_name", g.profile_name.data(), g.profile_name.size(),
+			ImGuiInputTextFlags_AutoSelectAll | ImGuiInputTextFlags_EnterReturnsTrue);
+		ImGui::TextDisabled("%s", text("Copies current settings", "从当前配置复制，名称可改"));
+		if (ImGui::Button(text("Create", "创建")) || enter) {
+			if (create_profile(runtime, false))
+				ImGui::CloseCurrentPopup();
+		}
+		ImGui::SameLine();
+		if (ImGui::Button(text("Cancel", "取消")))
+			ImGui::CloseCurrentPopup();
+		ImGui::EndPopup();
+	}
+}
+
 void draw_capture_profiles(effect_runtime *runtime) {
-	const auto label = [](const std::wstring &name) {
-		std::string value;
-		if (name.empty())
-			return std::string(text("Default (original INI)", "默认（原 INI）"));
-		wide_to_utf8(name, value);
-		return value;
-	};
 	ImGui::TextUnformatted(text("Capture profile", "拍摄配置"));
+	if (ImGui::IsItemHovered())
+		ImGui::SetTooltip("%s", text("Shortcuts, trigger and screenshot folder are shared.",
+			"快捷键、触发文件和截图目录共用。"));
 	const bool editing = g.group_editor_index >= 0 || g.rule_editor_index >= 0 ||
 		g.hotkey_capture_target != 0 || g.exclude_edits;
 	ImGui::BeginDisabled(editing || g.depth_dirty);
-	ImGui::SetNextItemWidth(-1.0f);
-	if (ImGui::BeginCombo("##profile", label(g.active_profile).c_str())) {
-		const auto option = [&](const std::wstring &name) {
-			const bool selected = name == g.active_profile;
-			if (ImGui::Selectable(label(name).c_str(), selected) && !selected)
-				select_profile(runtime, name);
-		};
-		option(L"");
-		for (const auto &name : g.profiles)
-			option(name);
-		ImGui::EndCombo();
-	}
+	draw_profile_tabs(runtime);
 	ImGui::EndDisabled();
-	ImGui::BeginDisabled(editing);
-	ImGui::SetNextItemWidth(-1.0f);
-	ImGui::InputTextWithHint("##profile_name", text("New profile name", "新配置名（新建家具可留空）"),
-		g.profile_name.data(), g.profile_name.size());
-	if (ImGui::Button(text("New furniture profile", "新建家具配置")))
-		create_profile(runtime, true);
-	ImGui::SameLine();
-	if (ImGui::Button(text("Copy current", "复制当前配置")))
-		create_profile(runtime, false);
-	ImGui::EndDisabled();
-	if (editing)
-		ImGui::TextWrapped("%s", text("Finish current edits before switching profiles.",
-			"请先保存或取消正在编辑的内容，再切换配置。"));
+	if (editing || g.depth_dirty)
+		ImGui::TextWrapped("%s", text("Save or revert edits before switching profiles.",
+			"请先保存或还原正在编辑的内容，再切换配置。"));
 	if (!g.config_loaded) {
 		ImGui::TextWrapped("%s", g.config_error.c_str());
 		return;
 	}
-	ImGui::TextWrapped("%s", text("Shortcuts, trigger and screenshot folder are shared.",
-		"快捷键、触发文件和截图目录共用。"));
+
 	ImGui::BeginDisabled(editing || g.depth_dirty);
 	bool furniture = g.cfg.mode.furniture;
-	if (ImGui::RadioButton(text("Character / VFX", "人物 / VFX"), !furniture))
-		furniture = false;
+	const char *character_mode = text("Character / VFX", "人物 / VFX");
+	const char *furniture_mode = text("Furniture / depth", "家具 / 深度");
+	ImGui::AlignTextToFramePadding();
+	ImGui::TextUnformatted(text("Mode", "拍摄模式"));
 	ImGui::SameLine();
-	if (ImGui::RadioButton(text("Furniture / depth", "家具 / 深度"), furniture))
-		furniture = true;
+	ImGui::SetNextItemWidth(-1.0f);
+	if (ImGui::BeginCombo("##capture_mode", furniture ? furniture_mode : character_mode)) {
+		if (ImGui::Selectable(character_mode, !furniture))
+			furniture = false;
+		if (ImGui::Selectable(furniture_mode, furniture))
+			furniture = true;
+		ImGui::EndCombo();
+	}
 	if (furniture != g.cfg.mode.furniture) {
 		auto mode = g.cfg.mode;
 		mode.furniture = furniture;
@@ -5018,22 +5127,12 @@ void draw_capture_profiles(effect_runtime *runtime) {
 	}
 	ImGui::EndDisabled();
 	if (g.cfg.mode.furniture) {
-		ImGui::TextWrapped("%s", text(
-			"Enable Generic Depth and NS_FurnitureCapture last. Keep the subject white and background black. Shader groups affect Character / VFX only.",
-			"启用 Generic Depth，将 NS_FurnitureCapture 放在效果末尾。预览时主体应为白色，背景为黑色。着色器组仅用于人物 / VFX。"));
-		const auto technique = runtime->find_technique(furniture_fx, "NS_FurnitureCapture");
-		const bool available = runtime->get_effects_state() && technique != 0 &&
-			runtime->get_technique_state(technique);
-		if (!available)
-			ImGui::TextColored(ImVec4(1, 0.75f, 0.2f, 1), "%s",
-				text("Waiting for ReShade and NS_FurnitureCapture", "等待启用 ReShade 和家具效果"));
-		ImGui::BeginDisabled(!available && !g.depth_preview);
-		if (ImGui::Checkbox(text("Mask preview", "蒙版预览"), &g.depth_preview) &&
-			!sync_depth_preview(runtime, g.depth_preview)) {
-			g.depth_preview = false;
-			capture_failure(text("Preview uniforms unavailable", "无法设置预览参数"));
-		}
-		ImGui::EndDisabled();
+		if (ImGui::Checkbox(text("Mask preview", "蒙版预览"), &g.depth_preview))
+			sync_depth_preview(runtime, g.depth_preview);
+		if (g.depth_preview)
+			ImGui::TextWrapped("%s", g.preview_missing ?
+				text("No DX11 scene depth detected", "当前未检测到游戏场景深度") :
+				text("White is kept. Black is transparent.", "白色保留，黑色透明。"));
 		auto &mode = g.cfg.mode;
 		bool changed = ImGui::DragFloat(text("Near", "近端"), &mode.near_depth,
 			0.00001f, 0.0f, 1.0f, "%.6f", ImGuiSliderFlags_AlwaysClamp);
@@ -5179,6 +5278,10 @@ void on_settings_overlay(effect_runtime *runtime) {
 				"NS Alpha Capture - 输出选项已保存"));
 		}
 	}
+	if (!g.cfg.output_black && !g.cfg.output_white && !g.cfg.output_transparent &&
+		!g.cfg.save_game_image && !g.cfg.output_effect_transparent)
+		ImGui::TextWrapped("%s", text("No files will be saved. Select Transparent for _Final.png.",
+			"当前不会保存图片。需要 _Final.png 时，请勾选「透明图」。"));
 	// 屏蔽着色器组：捕获时排除这些着色器。每组一行：名字|开关(1/0)|hash,hash
 	if (g.exclude_groups_dirty)
 		sync_exclude_groups_editor();
@@ -5232,7 +5335,9 @@ void on_settings_overlay(effect_runtime *runtime) {
 
 void on_destroy_device(device *) {
 	g.furniture_runtime = nullptr;
-	g.depth_preview = g.depth_ready = g.depth_rendered = false;
+	g.depth_preview = false;
+	g.native_depth = {};
+	g.preview_view.Reset();
 	g.screenshot_hidden_techniques.clear();
 	g.replay_capture_active = false;
 	g.shader_selector_active = false;
@@ -5264,11 +5369,11 @@ void on_reshade_present(effect_runtime *runtime) {
 		}
 	}
 	if (runtime && g.furniture_runtime == runtime) {
-		if (g.depth_ready && !g.game_image_valid)
+		if (!g.game_image_valid)
 			capture_game_image(runtime, "furniture_present");
 		capture_furniture_outputs(runtime);
 		g.furniture_runtime = nullptr;
-		g.depth_ready = g.depth_rendered = false;
+		g.native_depth = {};
 		restore_screenshot_hidden_techniques(runtime);
 		sync_depth_preview(runtime, g.depth_preview);
 	} else if (g.furniture_runtime) {
@@ -5293,6 +5398,7 @@ void on_reshade_present(effect_runtime *runtime) {
 				"着色器扫描完成 - 请在 addon 设置中选择候选项")));
 		}
 	}
+	update_native_preview(runtime);
 	if (g.hotkey_capture_target != 0)
 		return;
 	if (g.hotkey_suppress_key != 0) {
@@ -5314,7 +5420,8 @@ void on_reshade_present(effect_runtime *runtime) {
 		g.game_image_valid = false;
 		// 禁用 enabled_in_screenshot=false 的预览 technique，
 		// 避免污染 _Game.png。present 是非渲染时机，set_technique_state 不会重入。
-		hide_screenshot_excluded_techniques(runtime);
+		if (!g.cfg.mode.furniture || runtime->get_effects_state())
+			hide_screenshot_excluded_techniques(runtime);
 		if (!g.cfg.mode.furniture)
 			g.replay_capture_active = true;
 		log_line("capture armed: next frame capture active");
@@ -5349,8 +5456,13 @@ void on_reshade_overlay(effect_runtime *runtime) {
 	// 额外触发 finish_effects，那时 _back_buffer_resolved 还是上一帧残留（含面板）。
 	if (g.replay_capture_active && !g.game_image_valid)
 		capture_game_image(runtime, "overlay");
-	if (runtime == g.furniture_runtime && g.depth_ready && !g.game_image_valid)
+	if (runtime && runtime == g.furniture_runtime && !g.game_image_valid)
 		capture_game_image(runtime, "furniture_overlay");
+	if (g.cfg.mode.furniture && g.depth_preview && g.preview_view && !capturing()) {
+		const auto size = ImGui::GetIO().DisplaySize;
+		ImGui::GetBackgroundDrawList()->AddImage(reinterpret_cast<ImTextureID>(g.preview_view.Get()),
+			ImVec2(0, 0), size);
+	}
 	if (g.notification_message.empty() || GetTickCount64() >= g.notification_expires_at)
 		return;
 
@@ -5393,7 +5505,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
 		reshade::register_event<reshade::addon_event::draw>(on_draw);
 		reshade::register_event<reshade::addon_event::draw_indexed>(on_draw_indexed);
 		reshade::register_event<reshade::addon_event::clear_render_target_view>(on_clear_render_target_view);
-		reshade::register_event<reshade::addon_event::reshade_render_technique>(on_render_technique);
+		reshade::register_event<reshade::addon_event::clear_depth_stencil_view>(on_clear_scene_depth);
 		reshade::register_event<reshade::addon_event::reshade_begin_effects>(on_reshade_begin_effects);
 	reshade::register_event<reshade::addon_event::reshade_finish_effects>(on_reshade_finish_effects);
 		reshade::register_event<reshade::addon_event::reshade_reloaded_effects>(on_reshade_reloaded_effects);
@@ -5407,7 +5519,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
 		reshade::unregister_event<reshade::addon_event::reshade_overlay>(on_reshade_overlay);
 		reshade::unregister_event<reshade::addon_event::reshade_present>(on_reshade_present);
 		reshade::unregister_event<reshade::addon_event::reshade_reloaded_effects>(on_reshade_reloaded_effects);
-		reshade::unregister_event<reshade::addon_event::reshade_render_technique>(on_render_technique);
+		reshade::unregister_event<reshade::addon_event::clear_depth_stencil_view>(on_clear_scene_depth);
 		reshade::unregister_event<reshade::addon_event::reshade_begin_effects>(on_reshade_begin_effects);
 	reshade::unregister_event<reshade::addon_event::reshade_finish_effects>(on_reshade_finish_effects);
 		reshade::unregister_event<reshade::addon_event::clear_render_target_view>(on_clear_render_target_view);

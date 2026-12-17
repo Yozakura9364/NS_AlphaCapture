@@ -19,10 +19,14 @@ cl /nologo /O2 /EHsc /std:c++17 /utf-8 /DNDEBUG /W4 profiles-unit-test.cpp /Fe:p
 if errorlevel 1 exit /b 1
 profiles-unit-test.exe
 if errorlevel 1 exit /b 1
+cl /nologo /O2 /EHsc /std:c++17 /utf-8 /DNDEBUG /W4 native-depth-test.cpp /Fe:native-depth-test.exe /link d3d11.lib
+if errorlevel 1 exit /b 1
+native-depth-test.exe
+if errorlevel 1 exit /b 1
 rc /nologo /fo NS_AlphaCapture.res NS_AlphaCapture.rc
 if errorlevel 1 exit /b 1
 cl /nologo /LD /O2 /EHsc /std:c++17 /utf-8 /DNDEBUG /W4 /Iinclude NS_AlphaCapture.cpp NS_AlphaCapture.res /link user32.lib windowscodecs.lib ole32.lib /OUT:NS_AlphaCapture.addon64
 if errorlevel 1 exit /b 1
-del /q NS_AlphaCapture.obj NS_AlphaCapture.exp NS_AlphaCapture.lib NS_AlphaCapture.res rules-unit-test.obj profiles-unit-test.obj >nul 2>&1
+del /q NS_AlphaCapture.obj NS_AlphaCapture.exp NS_AlphaCapture.lib NS_AlphaCapture.res rules-unit-test.obj profiles-unit-test.obj native-depth-test.obj >nul 2>&1
 echo ADDON BUILD OK
 endlocal

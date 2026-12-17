@@ -690,8 +690,8 @@ test('stable build identifies the author and contains no lighting experiment cha
   assert.match(resource, /VALUE "ProductName", "NS Alpha Capture"/)
   assert.match(resource, /VALUE "CompanyName", "Nightingale Silence"/)
   assert.match(resource, /VALUE "FileDescription", "Transparent RGBA capture addon for FINAL FANTASY XIV"/)
-  assert.match(resource, /FILEVERSION 0,4,0,0/)
-  assert.match(resource, /PRODUCTVERSION 0,4,0,0/)
+  assert.match(resource, /FILEVERSION 0,4,1,0/)
+  assert.match(resource, /PRODUCTVERSION 0,4,1,0/)
   assert.match(build, /rc \/nologo \/fo NS_AlphaCapture\.res NS_AlphaCapture\.rc/)
   assert.match(build, /NS_AlphaCapture\.cpp NS_AlphaCapture\.res/)
   assert.doesNotMatch(source, /Author: Nightingale Silence|作者：Nightingale Silence/)
@@ -1106,26 +1106,45 @@ test('profiles preserve the base INI and share triggers and capture shortcuts', 
   assert.match(src, /return g\.replay_capture_active \|\| g\.furniture_runtime != nullptr/)
 })
 
+test('numbered profiles are separate from mode switches and can be used without creating files', () => {
+  const source = read('./NS_AlphaCapture.cpp')
+  const tabs = source.match(/void draw_profile_tabs\([^]*?\n\}/)?.[0] ?? ''
+  const settings = source.match(/void draw_capture_profiles\([^]*?\n\}/)?.[0] ?? ''
+  const slot = source.match(/void open_profile_slot\([^]*?\n\}/)?.[0] ?? ''
+  assert.match(tabs, /slots\{L"", second_profile\}/)
+  assert.match(tabs, /ImGuiWindowFlags_HorizontalScrollbar/)
+  assert.match(tabs, /EndChild\(\);[^]*Button\("\+##add_profile"/)
+  assert.match(tabs, /BeginPopup\("##new_profile"\)[^]*InputText\("##profile_name"/)
+  assert.match(slot, /name == second_profile[^]*create_profile\(runtime, true\)/)
+  assert.match(settings, /save_mode\(mode\)/)
+  assert.doesNotMatch(settings, /create_profile\(|InputTextWithHint/)
+  assert.match(source, /No files will be saved/)
+})
+
 test('furniture requires matching depth in the current frame, uses scene RGB and publishes Final last', () => {
   const src = read('./NS_AlphaCapture.cpp')
   const arm = src.match(/bool arm_furniture\([^]*?\n\}/)?.[0] ?? ''
-  assert.match(arm, /get_effects_state\(\)/)
-  assert.match(arm, /sync_depth_preview\(runtime, false\)/)
-  assert.match(arm, /g\.depth_ready = g\.depth_rendered = false/)
-  assert.match(src, /register_event<reshade::addon_event::reshade_render_technique>/)
-  assert.match(src, /g\.furniture_runtime == runtime && technique == g\.furniture_technique/)
-  assert.match(src, /g\.depth_ready = g\.depth_rendered/)
+  assert.match(arm, /begin_native_depth\(runtime\)/)
+  assert.doesNotMatch(arm, /get_effects_state|find_technique|set_effects_state/)
+  assert.doesNotMatch(src, /NS_FurnitureCapture|NS_FurnitureDepth|Generic Depth/)
+  assert.match(src, /register_event<reshade::addon_event::clear_depth_stencil_view>/)
+  assert.match(src, /g\.native_depth\.draw\(context, index_count\)/)
+  assert.match(src, /g\.native_depth\.draw\(context, vertex_count\)/)
+  assert.match(src, /g\.native_depth\.before_clear/)
+  assert.match(src, /g\.depth_preview && g\.preview_view && !capturing\(\)/)
+  assert.match(src, /GetBackgroundDrawList\(\)->AddImage/)
   assert.match(src, /if \(!g\.cfg\.mode\.furniture\)\s*g\.replay_capture_active = true/)
   const save = src.match(/bool capture_furniture_outputs\([^]*?\n\}/)?.[0] ?? ''
-  assert.match(save, /!g\.depth_ready \|\| !g\.game_image_valid/)
+  assert.match(save, /!g\.game_image_valid/)
   assert.match(save, /cutout = g\.game_image/)
-  assert.match(save, /if \(!read_furniture_mask\(runtime, cutout, kept\)\)\s*return false/)
+  assert.match(save, /if \(!read_furniture_mask\(cutout, kept\)\)\s*return false/)
   assert.doesNotMatch(save, /replay_frame_has_draws|read_replay_rgba32f/)
   assert.ok(save.indexOf('_Game.png') < save.indexOf('L"_Final.png"'))
   assert.match(save, /MoveFileExW/)
-  assert.match(src, /get_texture_binding\(variable, &srv, nullptr\)/)
-  assert.match(src, /desc.Width != image.width \|\| desc.Height != image.height/)
-  assert.match(read('./scripts/publish-release.ps1'), /NS_FurnitureCapture\.fx/)
+  assert.match(src, /image.width != g.native_width \|\| image.height != g.native_height/)
+  assert.match(src, /g\.native_depth\.read\(image.width, image.height, depth\)/)
+  assert.doesNotMatch(read('./scripts/publish-release.ps1'), /NS_FurnitureCapture\.fx/)
+  assert.match(read('./build.cmd'), /native-depth-test\.exe/)
 })
 
 test('exclusions and shader hunting adapt to long text and scaled fonts', () => {
