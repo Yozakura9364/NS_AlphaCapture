@@ -203,7 +203,9 @@ if (Test-Path -LiteralPath $zipPath -PathType Leaf) {
         if (($actualZipEntries -join '|') -ne ((($expectedZipEntries -replace '\\','/') | Sort-Object) -join '|')) {
             throw "Release ZIP entries differ from the expected file list."
         }
-        $zipDllEntry = $archive.GetEntry('reshade-addons\NS_AlphaCapture.addon64')
+        $zipDllEntry = $archive.Entries | Where-Object {
+            $_.FullName.Replace('\', '/') -ceq 'reshade-addons/NS_AlphaCapture.addon64'
+        } | Select-Object -First 1
         if ($null -eq $zipDllEntry) {
             throw 'Release ZIP does not contain the addon.'
         }
