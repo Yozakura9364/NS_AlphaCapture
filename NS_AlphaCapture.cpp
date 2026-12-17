@@ -32,6 +32,7 @@
 #include "crc32_hash.hpp"
 #include "NS_Hotkey.hpp"
 #include "shader_rules.hpp"
+#include "capture_profiles.hpp"
 
 #pragma comment(lib, "shell32.lib")
 
@@ -60,6 +61,7 @@ struct exclude_group {
 };
 
 struct config {
+	ns_capture::settings mode;
 	uint32_t capture_key = VK_F10;
 	uint32_t capture_modifiers = ns_white_backing::modifier_ctrl | ns_white_backing::modifier_shift;
 	uint32_t reload_key = VK_F9;
@@ -208,6 +210,16 @@ struct replay_resources {
 struct state {
 	config cfg;
 	std::wstring config_path;
+	std::wstring base_config_path, profiles_dir, active_profile;
+	std::vector<std::wstring> profiles;
+	std::array<char, 192> profile_name{};
+	bool depth_preview = false;
+	bool depth_dirty = false;
+	ns_capture::settings saved_mode;
+	effect_runtime *furniture_runtime = nullptr;
+	effect_technique furniture_technique{};
+	bool depth_rendered = false;
+	bool depth_ready = false;
 	std::wstring reshade_ini_path;
 	std::wstring default_output_dir;
 	std::wstring log_path;
@@ -236,7 +248,7 @@ struct state {
 	std::array<char, 256> group_name_input = {};
 	int rule_editor_index = -1;
 	std::vector<ns_alpha_rules::capture_rule> rule_editor_work;
-	std::vector<std::array<char, 64>> rule_editor_names;
+	std::vector<std::vector<char>> rule_editor_names;
 	std::string rule_editor_error;
 	bool hunting_open = false;
 	int hunting_target_group = -1;
@@ -275,7 +287,8 @@ struct state {
 	std::array<char, 1024> output_path_input = {};
 	std::array<char, 512> file_naming_input = {};
 	// 屏蔽组编辑框的文本缓冲（每行一组：名字|开关1/0|hash,hash）。
-	std::array<char, 2048> exclude_groups_input = {};
+	std::vector<char> exclude_groups_input = std::vector<char>(4096);
+	bool exclude_edits = false;
 	bool exclude_groups_dirty = true;
 };
 
@@ -534,51 +547,24 @@ std::string hotkey_modifier_name(uint32_t modifiers) {
 
 bool save_hotkey(const char *key_name_value, const char *modifiers_name,
 	uint32_t key, uint32_t modifiers) {
-	FILE *file = nullptr;
-	if (_wfopen_s(&file, g.config_path.c_str(), L"rb") != 0 || file == nullptr)
-		return false;
-	fseek(file, 0, SEEK_END);
-	const long length = ftell(file);
-	fseek(file, 0, SEEK_SET);
-	std::string content(length > 0 ? static_cast<size_t>(length) : 0, '\0');
-	const bool read_ok = content.empty() || fread(content.data(), 1, content.size(), file) == content.size();
-	fclose(file);
-	if (!read_ok)
-		return false;
-	if (!replace_ini_value(content, key_name_value, key_name(key)) ||
-		!replace_ini_value(content, modifiers_name, hotkey_modifier_name(modifiers)))
-		return false;
-	if (_wfopen_s(&file, g.config_path.c_str(), L"wb") != 0 || file == nullptr)
-		return false;
-	const bool write_ok = fwrite(content.data(), 1, content.size(), file) == content.size();
-	fclose(file);
-	return write_ok;
+	std::string content;
+	return ns_alpha_rules::rules_read_file(g.base_config_path, content) &&
+		set_capture_ini_value(content, key_name_value, key_name(key)) &&
+		set_capture_ini_value(content, modifiers_name, hotkey_modifier_name(modifiers)) &&
+		ns_capture::write(g.base_config_path, content);
 }
 
 bool save_output_selection(bool output_black, bool output_white, bool output_transparent,
 	bool save_game_image, bool output_effect_transparent) {
-	// 2026-10-25:允许全关(用户可只开游戏画面等),不再拒绝保存
-	FILE *file = nullptr;
-	if (_wfopen_s(&file, g.config_path.c_str(), L"rb") != 0 || file == nullptr)
-		return false;
-	fseek(file, 0, SEEK_END);
-	const long length = ftell(file);
-	fseek(file, 0, SEEK_SET);
-	std::string content(length > 0 ? static_cast<size_t>(length) : 0, '\0');
-	const bool read_ok = content.empty() || fread(content.data(), 1, content.size(), file) == content.size();
-	fclose(file);
-	if (!read_ok ||
+	std::string content;
+	if (!ns_alpha_rules::rules_read_file(g.config_path, content) ||
 		!set_capture_ini_value(content, "OutputBlack", output_black ? "1" : "0") ||
 		!set_capture_ini_value(content, "OutputWhite", output_white ? "1" : "0") ||
 		!set_capture_ini_value(content, "OutputTransparent", output_transparent ? "1" : "0") ||
 		!set_capture_ini_value(content, "SaveGameImage", save_game_image ? "1" : "0") ||
 		!set_capture_ini_value(content, "OutputEffectTransparent", output_effect_transparent ? "1" : "0"))
 		return false;
-	if (_wfopen_s(&file, g.config_path.c_str(), L"wb") != 0 || file == nullptr)
-		return false;
-	const bool write_ok = fwrite(content.data(), 1, content.size(), file) == content.size();
-	fclose(file);
-	return write_ok;
+	return ns_capture::write(g.config_path, content);
 }
 
 // 把屏蔽组编码成 ini 单键值：Name|Enabled|hash,hash;Name2|...
@@ -608,27 +594,11 @@ std::string encode_exclude_groups(const std::vector<exclude_group> &groups) {
 
 // 把 cfg 里的屏蔽组同步到编辑器文本缓冲（每行一组）。
 void sync_exclude_groups_editor() {
-	std::string text;
-	for (const exclude_group &grp : g.cfg.exclude_groups) {
-		text += grp.name;
-		text += "|";
-		text += grp.enabled ? "1" : "0";
-		text += "|";
-		std::vector<uint32_t> sorted(grp.hashes.begin(), grp.hashes.end());
-		std::sort(sorted.begin(), sorted.end());
-		bool first = true;
-		for (uint32_t hash : sorted) {
-			if (!first)
-				text += ",";
-			char buffer[16];
-			snprintf(buffer, sizeof(buffer), "0x%08X", hash);
-			text += buffer;
-			first = false;
-		}
-		text += "\n";
-	}
-	strncpy(g.exclude_groups_input.data(), text.c_str(), g.exclude_groups_input.size() - 1);
-	g.exclude_groups_input.back() = '\0';
+	std::string contents = encode_exclude_groups(g.cfg.exclude_groups);
+	std::replace(contents.begin(), contents.end(), ';', '\n');
+	g.exclude_groups_input.assign(contents.size() + 4096, 0);
+	std::copy(contents.begin(), contents.end(), g.exclude_groups_input.begin());
+	g.exclude_groups_dirty = g.exclude_edits = false;
 }
 
 // 解析一行 Name|Enabled|hash,hash 到 exclude_group。
@@ -640,6 +610,10 @@ bool parse_exclude_group_line(const std::string &line, exclude_group &group) {
 		return false;
 	group.name = trim_ascii(line.substr(0, first_bar));
 	const std::string enabled_text = trim_ascii(line.substr(first_bar + 1, second_bar - first_bar - 1));
+	if (group.name.find(';') != std::string::npos || (enabled_text != "0" &&
+		enabled_text != "1" && enabled_text != "true" && enabled_text != "false" &&
+		enabled_text != "True" && enabled_text != "False"))
+		return false;
 	group.enabled = enabled_text != "0" && enabled_text != "false" && enabled_text != "False";
 	group.hashes.clear();
 	const std::string hashes_text = line.substr(second_bar + 1);
@@ -649,16 +623,29 @@ bool parse_exclude_group_line(const std::string &line, exclude_group &group) {
 			comma == std::string::npos ? std::string::npos : comma - s));
 		if (!token.empty()) {
 			char *end = nullptr;
+			errno = 0;
 			const unsigned long parsed = std::strtoul(token.c_str(), &end, 0);
-			if (end != token.c_str() && end != nullptr && *end == '\0' &&
-				parsed <= UINT32_MAX && parsed != 0)
-				group.hashes.insert(static_cast<uint32_t>(parsed));
+			if (errno || token.front() == '-' || !end || end == token.c_str() || *end || !parsed)
+				return false;
+			group.hashes.insert(static_cast<uint32_t>(parsed));
 		}
 		if (comma == std::string::npos)
 			break;
 		s = comma + 1;
 	}
 	return !group.name.empty();
+}
+
+bool save_exclude_groups(std::vector<exclude_group> groups) {
+	std::string content;
+	if (!ns_alpha_rules::rules_read_file(g.config_path, content) ||
+		!set_capture_ini_value(content, "CaptureExcludeGroups", encode_exclude_groups(groups)) ||
+		!ns_capture::write(g.config_path, content))
+		return false;
+	g.cfg.exclude_groups = std::move(groups);
+	g.exclude_groups_dirty = true;
+	g.exclude_edits = false;
+	return true;
 }
 
 // 应用编辑器文本：逐行解析每组 → 写回 ini → 更新 cfg。
@@ -679,51 +666,17 @@ bool apply_exclude_groups_editor() {
 			break;
 		ls = le + 1;
 	}
-	FILE *file = nullptr;
-	if (_wfopen_s(&file, g.config_path.c_str(), L"rb") != 0 || file == nullptr)
-		return false;
-	fseek(file, 0, SEEK_END);
-	const long length = ftell(file);
-	fseek(file, 0, SEEK_SET);
-	std::string content(length > 0 ? static_cast<size_t>(length) : 0, '\0');
-	const bool read_ok = content.empty() || fread(content.data(), 1, content.size(), file) == content.size();
-	fclose(file);
-	if (!read_ok)
-		return false;
-	if (!set_capture_ini_value(content, "CaptureExcludeGroups", encode_exclude_groups(groups)))
-		return false;
-	if (_wfopen_s(&file, g.config_path.c_str(), L"wb") != 0 || file == nullptr)
-		return false;
-	const bool write_ok = fwrite(content.data(), 1, content.size(), file) == content.size();
-	fclose(file);
-	if (!write_ok)
-		return false;
-	g.cfg.exclude_groups = std::move(groups);
-	return true;
+	return save_exclude_groups(std::move(groups));
 }
 
 std::string trim_ascii(const std::string &value);
 
 bool save_file_naming(const std::string &configured_value) {
 	const std::string value = trim_ascii(configured_value);
-	if (value.empty() || value.size() >= 512 || value.find_first_of("\r\n") != std::string::npos)
-		return false;
-	FILE *file = nullptr;
-	if (_wfopen_s(&file, g.config_path.c_str(), L"rb") != 0 || file == nullptr)
-		return false;
-	fseek(file, 0, SEEK_END);
-	const long length = ftell(file);
-	fseek(file, 0, SEEK_SET);
-	std::string content(length > 0 ? static_cast<size_t>(length) : 0, '\0');
-	const bool read_ok = content.empty() || fread(content.data(), 1, content.size(), file) == content.size();
-	fclose(file);
-	if (!read_ok || !set_capture_ini_value(content, "FileNaming", value))
-		return false;
-	if (_wfopen_s(&file, g.config_path.c_str(), L"wb") != 0 || file == nullptr)
-		return false;
-	const bool write_ok = fwrite(content.data(), 1, content.size(), file) == content.size();
-	fclose(file);
-	if (!write_ok)
+	std::string content;
+	if (value.empty() || value.size() >= 512 || value.find_first_of("\r\n") != std::string::npos ||
+		!ns_alpha_rules::rules_read_file(g.config_path, content) ||
+		!set_capture_ini_value(content, "FileNaming", value) || !ns_capture::write(g.config_path, content))
 		return false;
 	g.cfg.file_naming = value;
 	sync_file_naming_input();
@@ -967,10 +920,11 @@ void sync_file_naming_input() {
 	g.file_naming_input[length] = '\0';
 }
 
-bool read_utf8_capture_config(std::vector<std::pair<std::string, std::string>> &entries,
+bool read_utf8_capture_config(const std::wstring &path,
+	std::vector<std::pair<std::string, std::string>> &entries,
 	std::string &error) {
 	FILE *file = nullptr;
-	if (_wfopen_s(&file, g.config_path.c_str(), L"rb") != 0 || file == nullptr) {
+	if (_wfopen_s(&file, path.c_str(), L"rb") != 0 || file == nullptr) {
 		error = "cannot open NS_AlphaCapture.ini";
 		return false;
 	}
@@ -981,7 +935,7 @@ bool read_utf8_capture_config(std::vector<std::pair<std::string, std::string>> &
 		return false;
 	}
 	const long file_size = ftell(file);
-	if (file_size < 0 || file_size > 64 * 1024 || fseek(file, 0, SEEK_SET) != 0) {
+	if (file_size < 0 || static_cast<size_t>(file_size) > ns_capture::max_ini || fseek(file, 0, SEEK_SET) != 0) {
 		fclose(file);
 		error = "NS_AlphaCapture.ini has an invalid size";
 		return false;
@@ -1088,6 +1042,16 @@ bool build_paths() {
 	const size_t separator = base.find_last_of(L"\\/");
 	base = separator == std::wstring::npos ? L"." : base.substr(0, separator);
 	g.config_path = base + L"\\NS_AlphaCapture.ini";
+	g.base_config_path = g.config_path;
+	g.profiles_dir = base + L"\\NS_AlphaCapture.profiles";
+	g.profiles = ns_capture::list(g.profiles_dir);
+	std::string active;
+	std::wstring name;
+	if (ns_alpha_rules::rules_read_file(g.profiles_dir + L"\\active.txt", active) &&
+		utf8_to_wide(active, name) && std::find(g.profiles.begin(), g.profiles.end(), name) != g.profiles.end()) {
+		g.active_profile = name;
+		g.config_path = ns_capture::profile_path(g.profiles_dir, name);
+	}
 	// Keep diagnostics beside the addon binary, separate from user capture files.
 	g.log_path = base + L"\\NS_AlphaCapture.log";
 	const size_t parent_separator = base.find_last_of(L"\\/");
@@ -1144,17 +1108,21 @@ bool load_config() {
 	std::vector<ns_alpha_rules::nonindexed_rule> fresh_nonindexed_rules;
 	std::vector<std::pair<std::string, std::string>> entries;
 	std::string error;
-	if (!read_utf8_capture_config(entries, error)) {
-		g.cfg = fresh;
+	std::vector<std::pair<std::string, std::string>> shared;
+	if (!read_utf8_capture_config(g.config_path, entries, error) ||
+		(g.config_path != g.base_config_path && !read_utf8_capture_config(g.base_config_path, shared, error)) ||
+		!ns_capture::read_settings(find_config_value(entries, "CaptureMode"),
+			find_config_value(entries, "DepthNear"), find_config_value(entries, "DepthFar"), fresh.mode)) {
 		g.config_loaded = false;
-		g.config_error = error;
-		show_notification(false, capture_failure_message(error));
+		g.config_error = error.empty() ? text("Invalid mode or depth range", "拍摄模式或深度范围无效") : error;
+		show_notification(false, capture_failure_message(g.config_error));
 		return false;
 	}
 
-	read_hotkey(entries, "CaptureKey", "CaptureModifiers", fresh.capture_key, fresh.capture_modifiers);
-	read_hotkey(entries, "ReloadKey", "ReloadModifiers", fresh.reload_key, fresh.reload_modifiers);
-	if (const std::string *trigger_value = find_config_value(entries, "TriggerFile")) {
+	const auto &common = g.config_path == g.base_config_path ? entries : shared;
+	read_hotkey(common, "CaptureKey", "CaptureModifiers", fresh.capture_key, fresh.capture_modifiers);
+	read_hotkey(common, "ReloadKey", "ReloadModifiers", fresh.reload_key, fresh.reload_modifiers);
+	if (const std::string *trigger_value = find_config_value(common, "TriggerFile")) {
 		const std::string trimmed = trim_ascii(*trigger_value);
 		fresh.trigger_file = (trimmed == "0") ? std::string() : trimmed;
 	}
@@ -1269,7 +1237,6 @@ bool load_config() {
 		!read_u32("LensFirstIndex", fresh.lens_first_index) ||
 		!read_u32("LensIndexCount", fresh.lens_index_count) ||
 		!read_u32_set("CaptureExcludePixelShaderHash", fresh.capture_exclude_pixel_shader_hashes)) {
-		g.cfg = fresh;
 		g.config_loaded = false;
 		g.config_error = "LensOnly configuration is invalid";
 		show_notification(false, capture_failure_message(g.config_error));
@@ -1315,9 +1282,7 @@ bool load_config() {
 			gs = group_end + 1;
 		}
 	}
-	g.cfg = fresh;
-
-	const std::string *output_value = find_config_value(entries, "OutputDirectory");
+	const std::string *output_value = find_config_value(common, "OutputDirectory");
 	std::wstring output_directory;
 	if (output_value != nullptr && !output_value->empty()) {
 		if (!utf8_to_wide(*output_value, output_directory)) {
@@ -1345,6 +1310,17 @@ bool load_config() {
 		return false;
 	}
 
+	g.cfg = std::move(fresh);
+	g.saved_mode = g.cfg.mode;
+	g.depth_preview = g.depth_dirty = g.exclude_edits = false;
+	g.hunting_target_group = -1;
+	g.hunting_cursor = 0;
+	g.hunting_marked_pixel.clear();
+	g.hunting_marked_vertex.clear();
+	g.learned_meshes.clear();
+	g.nonindexed_candidates.clear();
+	g.learned_scene_targets.clear();
+	g.confirmed_scene_targets.clear();
 	g.output_dir = output_directory;
 	g.rule_groups = std::move(fresh_rule_groups);
 	g.nonindexed_rules = std::move(fresh_nonindexed_rules);
@@ -1415,27 +1391,10 @@ bool save_output_directory(const std::string &configured_value) {
 		return false;
 	}
 
-	FILE *file = nullptr;
-	if (_wfopen_s(&file, g.config_path.c_str(), L"rb") != 0 || file == nullptr) {
-		g.output_dir = previous_output;
-		capture_failure(text("cannot open addon configuration", "无法打开 addon 配置"));
-		return false;
-	}
-	fseek(file, 0, SEEK_END);
-	const long length = ftell(file);
-	fseek(file, 0, SEEK_SET);
-	std::string content(length > 0 ? static_cast<size_t>(length) : 0, '\0');
-	const bool read_ok = content.empty() || fread(content.data(), 1, content.size(), file) == content.size();
-	fclose(file);
-	if (!read_ok || !replace_ini_value(content, "OutputDirectory", value) ||
-		_wfopen_s(&file, g.config_path.c_str(), L"wb") != 0 || file == nullptr) {
-		g.output_dir = previous_output;
-		capture_failure(text("cannot save screenshot path", "无法保存截图路径"));
-		return false;
-	}
-	const bool write_ok = fwrite(content.data(), 1, content.size(), file) == content.size();
-	fclose(file);
-	if (!write_ok) {
+	std::string content;
+	if (!ns_alpha_rules::rules_read_file(g.base_config_path, content) ||
+		!set_capture_ini_value(content, "OutputDirectory", value) ||
+		!ns_capture::write(g.base_config_path, content)) {
 		g.output_dir = previous_output;
 		capture_failure(text("cannot save screenshot path", "无法保存截图路径"));
 		return false;
@@ -2875,6 +2834,134 @@ bool capture_lens_effect_outputs(effect_runtime *runtime, const std::wstring &pr
 	return true;
 }
 
+constexpr char furniture_fx[] = "NS_FurnitureCapture.fx";
+
+bool capturing() {
+	return g.replay_capture_active || g.furniture_runtime != nullptr;
+}
+
+bool sync_depth_preview(effect_runtime *runtime, bool preview) {
+	if (!runtime)
+		return false;
+	const auto enabled = runtime->find_uniform_variable(furniture_fx, "NS_FurniturePreview");
+	const auto near_var = runtime->find_uniform_variable(furniture_fx, "NS_FurnitureNear");
+	const auto far_var = runtime->find_uniform_variable(furniture_fx, "NS_FurnitureFar");
+	if (enabled == 0 || near_var == 0 || far_var == 0)
+		return false;
+	runtime->set_uniform_value_float(near_var, &g.cfg.mode.near_depth, 1);
+	runtime->set_uniform_value_float(far_var, &g.cfg.mode.far_depth, 1);
+	runtime->set_uniform_value_bool(enabled, &preview, 1);
+	bool actual = !preview;
+	runtime->get_uniform_value_bool(enabled, &actual, 1);
+	return actual == preview;
+}
+
+bool arm_furniture(effect_runtime *runtime) {
+	if (!runtime || runtime->get_device()->get_api() != device_api::d3d11 ||
+		!runtime->get_effects_state())
+		return capture_failure(text("Enable ReShade effects (DX11)", "请启用 ReShade 效果（DX11）"));
+	const auto technique = runtime->find_technique(furniture_fx, "NS_FurnitureCapture");
+	if (technique == 0 || !runtime->get_technique_state(technique) || !sync_depth_preview(runtime, false))
+		return capture_failure(text("Enable NS_FurnitureCapture.fx and Generic Depth",
+			"请启用 NS_FurnitureCapture.fx 和 Generic Depth"));
+	if (!g.cfg.mode.valid())
+		return capture_failure(text("Invalid depth range", "深度范围无效"));
+	if (g.preview.active)
+		ns_alpha_rules::preview_exit(g.preview);
+	g.furniture_runtime = runtime;
+	g.furniture_technique = technique;
+	g.depth_ready = g.depth_rendered = false;
+	return true;
+}
+
+void on_render_technique(effect_runtime *runtime, effect_technique technique,
+	command_list *, resource_view, resource_view) {
+	if (g.furniture_runtime == runtime && technique == g.furniture_technique)
+		g.depth_rendered = true;
+}
+
+bool read_furniture_mask(effect_runtime *runtime, rgba_image &image, size_t &kept) {
+	const auto variable = runtime->find_texture_variable(furniture_fx, "NS_FurnitureDepth");
+	resource_view srv{};
+	if (variable != 0)
+		runtime->get_texture_binding(variable, &srv, nullptr);
+	if (srv == 0)
+		return capture_failure(text("Furniture depth is unavailable", "家具深度纹理不可用"));
+	auto *view = reinterpret_cast<ID3D11ShaderResourceView *>(srv.handle);
+	D3D11_SHADER_RESOURCE_VIEW_DESC view_desc{};
+	view->GetDesc(&view_desc);
+	ComPtr<ID3D11Resource> resource;
+	view->GetResource(&resource);
+	ComPtr<ID3D11Texture2D> source;
+	if (!resource || FAILED(resource.As(&source)) || view_desc.Format != DXGI_FORMAT_R32_FLOAT)
+		return capture_failure(text("Expected R32F depth texture", "需要 R32F 深度纹理"));
+	D3D11_TEXTURE2D_DESC desc{};
+	source->GetDesc(&desc);
+	if (desc.Width != image.width || desc.Height != image.height || desc.SampleDesc.Count != 1 ||
+		desc.ArraySize != 1 || desc.MipLevels != 1)
+		return capture_failure(text("Color and depth sizes differ", "颜色与深度纹理尺寸不匹配"));
+	ComPtr<ID3D11Device> device;
+	source->GetDevice(&device);
+	desc.Usage = D3D11_USAGE_STAGING;
+	desc.BindFlags = desc.MiscFlags = 0;
+	desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+	ComPtr<ID3D11Texture2D> staging;
+	if (FAILED(device->CreateTexture2D(&desc, nullptr, &staging)))
+		return capture_failure("Cannot create furniture depth staging texture");
+	ComPtr<ID3D11DeviceContext> context;
+	device->GetImmediateContext(&context);
+	context->CopyResource(staging.Get(), source.Get());
+	D3D11_MAPPED_SUBRESOURCE mapped{};
+	if (FAILED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)))
+		return capture_failure("Cannot map furniture depth texture");
+	const bool ok = ns_capture::mask_frame(g.cfg.mode, mapped.pData, mapped.RowPitch,
+		image.width, image.height, image.pixels, kept);
+	context->Unmap(staging.Get(), 0);
+	return ok || capture_failure(text("Invalid, empty or full mask. Check Generic Depth and range",
+		"蒙版无效、全黑或全白，请检查 Generic Depth 和深度范围"));
+}
+
+bool capture_furniture_outputs(effect_runtime *runtime) {
+	if (!g.depth_ready || !g.game_image_valid)
+		return capture_failure(text("No matching color/depth frame. Check NS_FurnitureCapture",
+			"未取得同帧颜色和深度，请检查 NS_FurnitureCapture"));
+	rgba_image cutout = g.game_image;
+	size_t kept = 0;
+	if (!read_furniture_mask(runtime, cutout, kept))
+		return false;
+	if (!ensure_output_directory())
+		return capture_failure(text("Cannot create output directory", "无法创建输出目录"));
+	const std::wstring prefix = make_capture_prefix(runtime);
+	std::string error;
+	const auto save = [&](const wchar_t *suffix, const rgba_image &image) {
+		const std::wstring path = prefix + suffix;
+		const auto temp = path + L"." + std::to_wstring(GetCurrentProcessId()) + L".tmp";
+		if (!save_texture_png(temp, image, error) ||
+			!MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+			DeleteFileW(temp.c_str());
+			return capture_failure(error.empty() ? "Cannot finalize furniture PNG" : error);
+		}
+		return true;
+	};
+	for (const bool white : { false, true }) {
+		if (!(white ? g.cfg.output_white : g.cfg.output_black))
+			continue;
+		rgba_image flat = cutout;
+		ns_capture::flatten(flat.pixels, white ? 255 : 0);
+		if (!save(white ? L"_White.png" : L"_Black.png", flat))
+			return false;
+	}
+	// FlowShoot watches _Final.png. Publish it only once all selected files are complete.
+	if ((g.cfg.save_game_image && !save(L"_Game.png", g.game_image)) ||
+		(g.cfg.output_effect_transparent && !save(L"_FinalEffects.png", cutout)) ||
+		(g.cfg.output_transparent && !save(L"_Final.png", cutout)))
+		return false;
+	log_line("furniture capture saved: size=%ux%u kept=%zu depth=[%.7g,%.7g)",
+		cutout.width, cutout.height, kept, g.cfg.mode.near_depth, g.cfg.mode.far_depth);
+	show_notification(true, text("Furniture capture complete", "家具捕获完成"));
+	return true;
+}
+
 bool capture_replay_outputs(effect_runtime *runtime) {
 	if (!g.config_loaded)
 		return capture_failure(g.config_error.empty() ? "configuration is unavailable" : g.config_error);
@@ -3799,6 +3886,8 @@ void update_replay_texture_bindings(effect_runtime *runtime) {
 }
 
 void on_reshade_begin_effects(effect_runtime *runtime, command_list *, resource_view, resource_view) {
+	if (runtime == g.furniture_runtime)
+		g.depth_rendered = g.depth_ready = false;
 	update_replay_texture_bindings(runtime);
 }
 
@@ -3861,7 +3950,11 @@ bool capture_game_image(effect_runtime *runtime, const char *stage) {
 // finish_effects 时机：ReShade 效果已渲染完、但 ReShade overlay（顶部灰横幅）、NS 通知
 // 横幅、Dalamud/MSI 等外部 overlay 都还没画到 backbuffer。这是能拿到的最干净的"玩家
 // 实际看到的游戏画面"，与捕获帧同帧同瞬间。
-void on_reshade_finish_effects(effect_runtime *, command_list *, resource_view, resource_view) {
+void on_reshade_finish_effects(effect_runtime *runtime, command_list *, resource_view, resource_view) {
+	if (runtime == g.furniture_runtime) {
+		g.depth_ready = g.depth_rendered;
+		g.depth_rendered = false;
+	}
 	// _Game.png 抓取已挪到 reshade_overlay（on_reshade_overlay 里的抓取）。finish_effects 在
 	// REST/Shader Toggler 环境下会被它手动 render_technique 额外提前触发，那时 capture_screenshot
 	// 读的 _back_buffer_resolved 还是上一帧残留（含面板），导致面板混进 _Game.png。
@@ -3870,6 +3963,11 @@ void on_reshade_finish_effects(effect_runtime *, command_list *, resource_view, 
 }
 
 void on_reshade_reloaded_effects(effect_runtime *runtime) {
+	if (runtime == g.furniture_runtime) {
+		g.furniture_technique = {};
+		g.depth_ready = g.depth_rendered = false;
+	}
+	g.depth_preview = false;
 	// effects 重载后 technique handle 失效，禁用状态由 ReShade 重置，直接清空记录。
 	g.screenshot_hidden_techniques.clear();
 	update_replay_texture_bindings(runtime);
@@ -4103,8 +4201,8 @@ void open_rule_editor(size_t index) {
 	g.rule_editor_work = g.rule_groups[index].rules;
 	g.rule_editor_names.clear();
 	for (const ns_alpha_rules::capture_rule &rule : g.rule_groups[index].rules) {
-		std::array<char, 64> name = {};
-		strncpy_s(name.data(), name.size(), rule.name.c_str(), _TRUNCATE);
+		std::vector<char> name(rule.name.size() + 128);
+		std::copy(rule.name.begin(), rule.name.end(), name.begin());
 		g.rule_editor_names.push_back(name);
 	}
 	g.rule_editor_error.clear();
@@ -4186,6 +4284,15 @@ void draw_group_editor_inline(size_t index) {
 	ImGui::Unindent();
 }
 
+int resize_text_buffer(ImGuiInputTextCallbackData *data) {
+	if (data->EventFlag == ImGuiInputTextFlags_CallbackResize) {
+		auto &buffer = *static_cast<std::vector<char> *>(data->UserData);
+		buffer.resize(static_cast<size_t>(data->BufSize));
+		data->Buf = buffer.data();
+	}
+	return 0;
+}
+
 void draw_rule_editor_window() {
 	if (g.rule_editor_index < 0 ||
 		static_cast<size_t>(g.rule_editor_index) >= g.rule_groups.size()) {
@@ -4262,7 +4369,10 @@ void draw_rule_editor_window() {
 			ImGui::TableSetColumnIndex(6);
 			ImGui::SetNextItemWidth(-1.0f);
 			ImGui::InputText("##rule_name", g.rule_editor_names[index].data(),
-				g.rule_editor_names[index].size());
+				g.rule_editor_names[index].size(), ImGuiInputTextFlags_CallbackResize,
+				resize_text_buffer, &g.rule_editor_names[index]);
+			if (ImGui::IsItemHovered())
+				ImGui::SetTooltip("%s", g.rule_editor_names[index].data());
 			ImGui::TableSetColumnIndex(7);
 			if (!rule.enabled)
 				ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.2f, 1.0f),
@@ -4299,7 +4409,7 @@ void draw_rule_editor_window() {
 	ImGui::EndChild();
 	if (ImGui::Button(text("Add rule", "新增规则"))) {
 		g.rule_editor_work.push_back(ns_alpha_rules::capture_rule{});
-		g.rule_editor_names.push_back({});
+		g.rule_editor_names.emplace_back(128, '\0');
 	}
 	if (!g.rule_editor_error.empty())
 		ImGui::TextColored(ImVec4(1.0f, 0.3f, 0.3f, 1.0f), "%s", g.rule_editor_error.c_str());
@@ -4381,6 +4491,39 @@ void notify_isolation_toggle() {
 		std::to_string(count) + text(" selected)", " 个着色器）"));
 }
 
+std::string shader_details(uint32_t hash, bool pixel) {
+	std::string label = (pixel ? "PS " : "VS ") + format_hash_hex(hash);
+	for (const auto &group : g.rule_groups) {
+		for (const auto &rule : group.rules) {
+			if ((pixel ? rule.pixel : rule.vertex) == hash)
+				label += "\n" + group.name + (rule.name.empty() ? "" : " / " + rule.name);
+		}
+	}
+	for (const auto &rule : g.nonindexed_rules)
+		if ((pixel ? rule.pixel : rule.vertex) == hash && !rule.name.empty())
+			label += "\n" + rule.name;
+	if (pixel)
+		for (const auto &group : g.cfg.exclude_groups)
+			if (group.hashes.count(hash))
+				label += std::string(text("\nExcluded group / ", "\n屏蔽组 / ")) + group.name;
+	return label;
+}
+
+void draw_shader_hash(uint32_t hash, bool pixel) {
+	const std::string value = format_hash_hex(hash);
+	ImGui::TextUnformatted(value.c_str());
+	if (ImGui::IsItemHovered()) {
+		ImGui::BeginTooltip();
+		ImGui::PushTextWrapPos(ImGui::GetFontSize() * 40);
+		ImGui::TextUnformatted(shader_details(hash, pixel).c_str());
+		ImGui::TextDisabled("%s", text("Click to copy hash", "点击复制哈希"));
+		ImGui::PopTextWrapPos();
+		ImGui::EndTooltip();
+	}
+	if (ImGui::IsItemClicked())
+		ImGui::SetClipboardText(value.c_str());
+}
+
 void draw_hunting_window() {
 	if (!g.hunting_open) {
 		if (g.preview.active)
@@ -4388,6 +4531,10 @@ void draw_hunting_window() {
 		return;
 	}
 	bool open = true;
+	const float em = ImGui::GetFontSize();
+	const auto screen = ImGui::GetIO().DisplaySize;
+	ImGui::SetNextWindowSize(ImVec2(std::min(58 * em, screen.x * 0.9f),
+		std::min(38 * em, screen.y * 0.85f)), ImGuiCond_FirstUseEver);
 	if (!ImGui::Begin(text("Shader hunting###hunting", "着色器猎取###hunting"), &open)) {
 		ImGui::End();
 		return;
@@ -4470,7 +4617,6 @@ void draw_hunting_window() {
 			}
 			if (g.hunting_cursor >= hashes.size())
 				g.hunting_cursor = hashes.size() - 1;
-			const uint32_t current = hashes[g.hunting_cursor];
 			if (ImGui::Button(text("First", "首项"))) g.hunting_cursor = 0;
 			ImGui::SameLine();
 			if (ImGui::Button(text("Prev", "上一项")) && g.hunting_cursor > 0)
@@ -4482,11 +4628,16 @@ void draw_hunting_window() {
 			ImGui::SameLine();
 			if (ImGui::Button(text("Last", "末项")))
 				g.hunting_cursor = hashes.size() - 1;
+			const uint32_t current = hashes[g.hunting_cursor];
 			uint32_t draws = 0;
 			for (const shader_candidate &candidate : g.shader_candidates) {
 				if ((pixel_stage ? candidate.rule.pixel : candidate.rule.vertex) == current)
 					draws += candidate.draw_count;
 			}
+			const auto details = shader_details(current, pixel_stage);
+			ImGui::TextWrapped("%s", details.c_str());
+			if (ImGui::SmallButton(text("Copy details", "复制完整信息")))
+				ImGui::SetClipboardText(details.c_str());
 			ImGui::Text("%zu / %zu  %s  %s %u", g.hunting_cursor + 1, hashes.size(),
 				format_hash_hex(current).c_str(), text("draws:", "draw 次数："), draws);
 			if (marked.count(current) != 0) {
@@ -4506,7 +4657,7 @@ void draw_hunting_window() {
 				if (ImGui::Button(selected ? text("Cancel isolation", "取消隔离") :
 					text("Isolate preview", "隔离预览"))) {
 					const bool toggled = ns_alpha_rules::preview_toggle_isolation(g.preview, current,
-						g.replay_capture_active);
+						capturing());
 					if (!toggled)
 						show_notification(false, text(
 							"Preview unavailable during capture", "捕获期间不能预览"));
@@ -4522,26 +4673,31 @@ void draw_hunting_window() {
 	ImGui::Separator();
 	ImGui::TextUnformatted(text("Observed draws", "观察到的 draw 候选"));
 	const std::vector<size_t> order = sorted_candidate_indices();
-	if (ImGui::BeginTable("##hunting_draws", 6, ImGuiTableFlags_SizingStretchProp |
-		ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_NoSavedSettings)) {
-		ImGui::TableSetupColumn("PS", ImGuiTableColumnFlags_WidthFixed, 92.0f);
-		ImGui::TableSetupColumn("VS", ImGuiTableColumnFlags_WidthFixed, 92.0f);
-		ImGui::TableSetupColumn(text("Geometry", "几何"), ImGuiTableColumnFlags_WidthFixed, 130.0f);
-		ImGui::TableSetupColumn(text("Draws", "次数"), ImGuiTableColumnFlags_WidthFixed, 48.0f);
-		ImGui::TableSetupColumn("##add", ImGuiTableColumnFlags_WidthFixed, 90.0f);
-		ImGui::TableSetupColumn("##remove", ImGuiTableColumnFlags_WidthFixed, 90.0f);
+	const auto flags = ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_Resizable |
+		ImGuiTableFlags_ScrollX | ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg |
+		ImGuiTableFlags_BordersInnerV;
+	const float hash_width = ImGui::CalcTextSize("0xFFFFFFFF  *").x + em;
+	if (ImGui::BeginTable("##hunting_draws", 6, flags, ImVec2(-1.0f, 14 * em))) {
+		ImGui::TableSetupScrollFreeze(0, 1);
+		ImGui::TableSetupColumn("PS", ImGuiTableColumnFlags_WidthFixed, hash_width);
+		ImGui::TableSetupColumn("VS", ImGuiTableColumnFlags_WidthFixed, hash_width);
+		ImGui::TableSetupColumn(text("Geometry", "几何"), ImGuiTableColumnFlags_WidthFixed, 14 * em);
+		ImGui::TableSetupColumn(text("Draws", "次数"), ImGuiTableColumnFlags_WidthFixed, 4 * em);
+		ImGui::TableSetupColumn("##add", ImGuiTableColumnFlags_WidthFixed, 8 * em);
+		ImGui::TableSetupColumn("##remove", ImGuiTableColumnFlags_WidthFixed, 5 * em);
+		ImGui::TableHeadersRow();
 		for (const size_t candidate_index : order) {
 			const shader_candidate &candidate = g.shader_candidates[candidate_index];
 			ImGui::PushID(static_cast<int>(candidate_index));
 			ImGui::TableNextRow();
 			ImGui::TableSetColumnIndex(0);
-			ImGui::TextUnformatted(format_hash_hex(candidate.rule.pixel).c_str());
+			draw_shader_hash(candidate.rule.pixel, true);
 			if (g.hunting_marked_pixel.count(candidate.rule.pixel) != 0) {
 				ImGui::SameLine();
 				ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.2f, 1.0f), "*");
 			}
 			ImGui::TableSetColumnIndex(1);
-			ImGui::TextUnformatted(format_hash_hex(candidate.rule.vertex).c_str());
+			draw_shader_hash(candidate.rule.vertex, false);
 			if (g.hunting_marked_vertex.count(candidate.rule.vertex) != 0) {
 				ImGui::SameLine();
 				ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.2f, 1.0f), "*");
@@ -4604,22 +4760,22 @@ void draw_hunting_window() {
 	if (!g.hunting_nonindexed_candidates.empty()) {
 		ImGui::Separator();
 		ImGui::TextUnformatted(text("Observed non-indexed draws", "非索引 draw 候选"));
-		if (ImGui::BeginTable("##hunting_nonindexed_draws", 5,
-			ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_RowBg |
-			ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_NoSavedSettings)) {
-			ImGui::TableSetupColumn("PS", ImGuiTableColumnFlags_WidthFixed, 92.0f);
-			ImGui::TableSetupColumn("VS", ImGuiTableColumnFlags_WidthFixed, 92.0f);
-			ImGui::TableSetupColumn(text("Geometry", "几何"), ImGuiTableColumnFlags_WidthFixed, 150.0f);
-			ImGui::TableSetupColumn(text("Draws", "次数"), ImGuiTableColumnFlags_WidthFixed, 48.0f);
-			ImGui::TableSetupColumn("##isolate_nonindexed", ImGuiTableColumnFlags_WidthFixed, 100.0f);
+		if (ImGui::BeginTable("##hunting_nonindexed_draws", 5, flags, ImVec2(-1.0f, 10 * em))) {
+			ImGui::TableSetupScrollFreeze(0, 1);
+			ImGui::TableSetupColumn("PS", ImGuiTableColumnFlags_WidthFixed, hash_width);
+			ImGui::TableSetupColumn("VS", ImGuiTableColumnFlags_WidthFixed, hash_width);
+			ImGui::TableSetupColumn(text("Geometry", "几何"), ImGuiTableColumnFlags_WidthFixed, 16 * em);
+			ImGui::TableSetupColumn(text("Draws", "次数"), ImGuiTableColumnFlags_WidthFixed, 4 * em);
+			ImGui::TableSetupColumn("##isolate_nonindexed", ImGuiTableColumnFlags_WidthFixed, 8 * em);
+			ImGui::TableHeadersRow();
 			for (size_t index = 0; index < g.hunting_nonindexed_candidates.size(); ++index) {
 				const nonindexed_candidate &candidate = g.hunting_nonindexed_candidates[index];
 				ImGui::PushID(static_cast<int>(index));
 				ImGui::TableNextRow();
 				ImGui::TableSetColumnIndex(0);
-				ImGui::TextUnformatted(format_hash_hex(candidate.pixel).c_str());
+				draw_shader_hash(candidate.pixel, true);
 				ImGui::TableSetColumnIndex(1);
-				ImGui::TextUnformatted(format_hash_hex(candidate.vertex).c_str());
+				draw_shader_hash(candidate.vertex, false);
 				ImGui::TableSetColumnIndex(2);
 				ImGui::Text("%u:%u  %ux%u", candidate.vertex_count,
 					candidate.instance_count, candidate.width, candidate.height);
@@ -4630,7 +4786,7 @@ void draw_hunting_window() {
 				if (ImGui::SmallButton(selected ? text("Cancel isolation", "取消隔离") :
 					text("Isolate preview", "临时隔离"))) {
 					const bool toggled = ns_alpha_rules::preview_toggle_isolation(g.preview, candidate.pixel,
-						g.replay_capture_active);
+						capturing());
 					if (!toggled)
 						show_notification(false, text(
 							"Preview unavailable during capture", "捕获期间不能隔离"));
@@ -4713,8 +4869,204 @@ void draw_group_list_settings() {
 	}
 }
 
+bool store_mode(std::string &content, const ns_capture::settings &mode) {
+	return mode.valid() &&
+		set_capture_ini_value(content, "CaptureMode", mode.furniture ? "Furniture" : "Character") &&
+		set_capture_ini_value(content, "DepthNear", ns_capture::depth_text(mode.near_depth)) &&
+		set_capture_ini_value(content, "DepthFar", ns_capture::depth_text(mode.far_depth));
+}
+
+bool save_mode(const ns_capture::settings &mode) {
+	std::string content;
+	if (!ns_alpha_rules::rules_read_file(g.config_path, content) ||
+		!store_mode(content, mode) || !ns_capture::write(g.config_path, content))
+		return capture_failure(text("Could not save capture settings", "无法保存拍摄设置"));
+	g.saved_mode = g.cfg.mode = mode;
+	g.depth_dirty = false;
+	return true;
+}
+
+bool select_profile(effect_runtime *runtime, const std::wstring &name) {
+	const auto previous_path = g.config_path;
+	const auto previous_valid = g.config_loaded;
+	const auto previous_error = g.config_error;
+	const auto previous_preview = g.depth_preview;
+	const auto previous_dirty = g.depth_dirty;
+	const auto previous_mode = g.cfg.mode;
+	std::string utf8;
+	if (!wide_to_utf8(name, utf8) || (!name.empty() && !ns_capture::valid_name(name)))
+		return false;
+	if (g.depth_preview)
+		sync_depth_preview(runtime, false);
+	g.config_path = name.empty() ? g.base_config_path : ns_capture::profile_path(g.profiles_dir, name);
+	// Do not switch the persistent selection until the complete INI has been parsed.
+	if (!load_config()) {
+		g.config_path = previous_path;
+		g.config_loaded = previous_valid;
+		g.config_error = previous_error;
+		if (previous_preview)
+			sync_depth_preview(runtime, true);
+		return false;
+	}
+	if (!ns_capture::write(g.profiles_dir + L"\\active.txt", utf8)) {
+		g.config_path = previous_path;
+		if (load_config()) {
+			g.cfg.mode = previous_mode;
+			g.depth_dirty = previous_dirty;
+			g.depth_preview = previous_preview && sync_depth_preview(runtime, true);
+		}
+		return capture_failure(text("Cannot save profile selection", "无法保存配置选择"));
+	}
+	g.active_profile = name;
+	g.profile_name.fill(0);
+	show_notification(true, text("Capture profile loaded", "拍摄配置已载入"));
+	return true;
+}
+
+void create_profile(effect_runtime *runtime, bool furniture) {
+	std::wstring name;
+	const auto input = trim_ascii(g.profile_name.data());
+	if (!utf8_to_wide(input.empty() && furniture ? text("Furniture", "家具") : input, name) ||
+		!ns_capture::valid_name(name)) {
+		capture_failure(text("Use a name of 1-48 characters without path symbols or #",
+			"请输入 1 至 48 字的配置名，不能包含路径符号或 #"));
+		return;
+	}
+	if (!CreateDirectoryW(g.profiles_dir.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) {
+		capture_failure(text("Cannot create profiles directory", "无法创建配置目录"));
+		return;
+	}
+	// A new furniture profile inherits the default file but always produces _Final.
+	// A copy inherits the current saved rules and the visible depth range.
+	std::string bytes;
+	ns_capture::settings mode = furniture ? ns_capture::settings{} : g.cfg.mode;
+	if (furniture)
+		mode.furniture = true;
+	if (!ns_alpha_rules::rules_read_file(furniture ? g.base_config_path : g.config_path, bytes) ||
+		!store_mode(bytes, mode) ||
+		(furniture && (!set_capture_ini_value(bytes, "OutputTransparent", "1") ||
+			!set_capture_ini_value(bytes, "OutputEffectTransparent", "0") ||
+			!set_capture_ini_value(bytes, "OutputBlack", "0") ||
+			!set_capture_ini_value(bytes, "OutputWhite", "0"))) ||
+		!ns_capture::write(ns_capture::profile_path(g.profiles_dir, name), bytes, false)) {
+		capture_failure(text("Name already used or profile cannot be saved", "配置重名或无法保存"));
+		return;
+	}
+	g.profiles = ns_capture::list(g.profiles_dir);
+	select_profile(runtime, name);
+}
+
+void draw_capture_profiles(effect_runtime *runtime) {
+	const auto label = [](const std::wstring &name) {
+		std::string value;
+		if (name.empty())
+			return std::string(text("Default (original INI)", "默认（原 INI）"));
+		wide_to_utf8(name, value);
+		return value;
+	};
+	ImGui::TextUnformatted(text("Capture profile", "拍摄配置"));
+	const bool editing = g.group_editor_index >= 0 || g.rule_editor_index >= 0 ||
+		g.hotkey_capture_target != 0 || g.exclude_edits;
+	ImGui::BeginDisabled(editing || g.depth_dirty);
+	ImGui::SetNextItemWidth(-1.0f);
+	if (ImGui::BeginCombo("##profile", label(g.active_profile).c_str())) {
+		const auto option = [&](const std::wstring &name) {
+			const bool selected = name == g.active_profile;
+			if (ImGui::Selectable(label(name).c_str(), selected) && !selected)
+				select_profile(runtime, name);
+		};
+		option(L"");
+		for (const auto &name : g.profiles)
+			option(name);
+		ImGui::EndCombo();
+	}
+	ImGui::EndDisabled();
+	ImGui::BeginDisabled(editing);
+	ImGui::SetNextItemWidth(-1.0f);
+	ImGui::InputTextWithHint("##profile_name", text("New profile name", "新配置名（新建家具可留空）"),
+		g.profile_name.data(), g.profile_name.size());
+	if (ImGui::Button(text("New furniture profile", "新建家具配置")))
+		create_profile(runtime, true);
+	ImGui::SameLine();
+	if (ImGui::Button(text("Copy current", "复制当前配置")))
+		create_profile(runtime, false);
+	ImGui::EndDisabled();
+	if (editing)
+		ImGui::TextWrapped("%s", text("Finish current edits before switching profiles.",
+			"请先保存或取消正在编辑的内容，再切换配置。"));
+	if (!g.config_loaded) {
+		ImGui::TextWrapped("%s", g.config_error.c_str());
+		return;
+	}
+	ImGui::TextWrapped("%s", text("Shortcuts, trigger and screenshot folder are shared.",
+		"快捷键、触发文件和截图目录共用。"));
+	ImGui::BeginDisabled(editing || g.depth_dirty);
+	bool furniture = g.cfg.mode.furniture;
+	if (ImGui::RadioButton(text("Character / VFX", "人物 / VFX"), !furniture))
+		furniture = false;
+	ImGui::SameLine();
+	if (ImGui::RadioButton(text("Furniture / depth", "家具 / 深度"), furniture))
+		furniture = true;
+	if (furniture != g.cfg.mode.furniture) {
+		auto mode = g.cfg.mode;
+		mode.furniture = furniture;
+		if (save_mode(mode)) {
+			g.depth_preview = false;
+			sync_depth_preview(runtime, false);
+			ns_alpha_rules::preview_exit(g.preview);
+		}
+	}
+	ImGui::EndDisabled();
+	if (g.cfg.mode.furniture) {
+		ImGui::TextWrapped("%s", text(
+			"Enable Generic Depth and NS_FurnitureCapture last. Keep the subject white and background black. Shader groups affect Character / VFX only.",
+			"启用 Generic Depth，将 NS_FurnitureCapture 放在效果末尾。预览时主体应为白色，背景为黑色。着色器组仅用于人物 / VFX。"));
+		const auto technique = runtime->find_technique(furniture_fx, "NS_FurnitureCapture");
+		const bool available = runtime->get_effects_state() && technique != 0 &&
+			runtime->get_technique_state(technique);
+		if (!available)
+			ImGui::TextColored(ImVec4(1, 0.75f, 0.2f, 1), "%s",
+				text("Waiting for ReShade and NS_FurnitureCapture", "等待启用 ReShade 和家具效果"));
+		ImGui::BeginDisabled(!available && !g.depth_preview);
+		if (ImGui::Checkbox(text("Mask preview", "蒙版预览"), &g.depth_preview) &&
+			!sync_depth_preview(runtime, g.depth_preview)) {
+			g.depth_preview = false;
+			capture_failure(text("Preview uniforms unavailable", "无法设置预览参数"));
+		}
+		ImGui::EndDisabled();
+		auto &mode = g.cfg.mode;
+		bool changed = ImGui::DragFloat(text("Near", "近端"), &mode.near_depth,
+			0.00001f, 0.0f, 1.0f, "%.6f", ImGuiSliderFlags_AlwaysClamp);
+		changed |= ImGui::DragFloat(text("Far", "远端"), &mode.far_depth,
+			0.00001f, 0.0f, 1.0f, "%.6f", ImGuiSliderFlags_AlwaysClamp);
+		if (changed) {
+			g.depth_dirty = true;
+			if (g.depth_preview)
+				sync_depth_preview(runtime, true);
+		}
+		if (!mode.valid())
+			ImGui::TextWrapped("%s", text("Near must be below Far.", "近端必须小于远端。"));
+		ImGui::BeginDisabled(!mode.valid());
+		if (ImGui::Button(text("Save depth range", "保存深度范围")) && save_mode(mode))
+			show_notification(true, text("Depth range saved", "深度范围已保存"));
+		ImGui::EndDisabled();
+		if (g.depth_dirty) {
+			ImGui::SameLine();
+			if (ImGui::Button(text("Revert", "还原范围"))) {
+				mode = g.saved_mode;
+				g.depth_dirty = false;
+				if (g.depth_preview)
+					sync_depth_preview(runtime, true);
+			}
+		}
+	}
+	ImGui::Separator();
+}
+
 void on_settings_overlay(effect_runtime *runtime) {
 	update_locale(runtime);
+	ImGui::BeginDisabled(capturing());
+	draw_capture_profiles(runtime);
 	const std::array<const char *, 4> setting_labels = {
 		text("Screenshot shortcut", "截图快捷键"),
 		text("Reload shortcut", "重载快捷键"),
@@ -4805,13 +5157,9 @@ void on_settings_overlay(effect_runtime *runtime) {
 		ImGui::TextUnformatted(text("Output", "输出"));
 		ImGui::TableSetColumnIndex(1);
 		output_changed |= ImGui::Checkbox(text("Black background", "黑底图"), &output_black);
-		ImGui::SameLine();
 		output_changed |= ImGui::Checkbox(text("White background", "白底图"), &output_white);
-		ImGui::SameLine();
 		output_changed |= ImGui::Checkbox(text("Transparent", "透明图"), &output_transparent);
-		ImGui::SameLine();
 		output_changed |= ImGui::Checkbox(text("Game image", "游戏画面"), &save_game_image);
-		ImGui::SameLine();
 		output_changed |= ImGui::Checkbox(text("Effected transparent", "带效果透明底"), &output_effect_transparent);
 		ImGui::EndTable();
 	}
@@ -4832,32 +5180,60 @@ void on_settings_overlay(effect_runtime *runtime) {
 		}
 	}
 	// 屏蔽着色器组：捕获时排除这些着色器。每组一行：名字|开关(1/0)|hash,hash
-	if (g.exclude_groups_dirty) {
+	if (g.exclude_groups_dirty)
 		sync_exclude_groups_editor();
-		g.exclude_groups_dirty = false;
-	}
 	ImGui::Separator();
 	ImGui::TextUnformatted(text("Excluded shader groups", "屏蔽着色器组"));
-	ImGui::TextWrapped("%s", text(
-		"One group per line: name | enabled(1/0) | hash,hash. Matched shaders are skipped during capture. Set a group's flag to 0 if it eats something you want to keep.",
-		"每行一组：名字 | 开关(1/0) | hash,hash。捕获时跳过这些着色器。误伤时把该组开关改成 0。"));
-	ImGui::SetNextItemWidth(-1.0f);
-	ImGui::InputTextMultiline("##exclude_groups", g.exclude_groups_input.data(),
-		g.exclude_groups_input.size(), ImVec2(0.0f, 64.0f));
-	if (ImGui::Button(text("Apply excluded groups", "应用屏蔽组"))) {
-		if (apply_exclude_groups_editor())
-			show_notification(true, text("NS Alpha Capture - Excluded groups saved",
-				"NS Alpha Capture - 屏蔽组已保存"));
-		else
-			show_notification(false, capture_failure_message(text("Invalid excluded groups format",
-				"屏蔽组格式无效")));
+	ImGui::TextWrapped("%s", text("Checked groups are skipped in Character / VFX captures. Changes save immediately.",
+		"勾选后，人物 / VFX 捕获会跳过该组。开关即时保存。"));
+	ImGui::BeginDisabled(g.exclude_edits);
+	for (size_t i = 0; i < g.cfg.exclude_groups.size(); ++i) {
+		const auto &group = g.cfg.exclude_groups[i];
+		ImGui::PushID(static_cast<int>(i));
+		bool enabled = group.enabled;
+		const bool changed = ImGui::Checkbox("##exclude", &enabled);
+		ImGui::SameLine();
+		ImGui::TextWrapped("%s (%zu)", group.name.c_str(), group.hashes.size());
+		ImGui::PopID();
+		if (changed) {
+			auto groups = g.cfg.exclude_groups;
+			groups[i].enabled = enabled;
+			if (save_exclude_groups(std::move(groups)))
+				sync_exclude_groups_editor();
+			else
+				capture_failure(text("Cannot save excluded groups", "无法保存屏蔽组"));
+		}
+	}
+	ImGui::EndDisabled();
+	if (ImGui::CollapsingHeader(text("Edit group text###excluded_text", "编辑分组文本###excluded_text"),
+		g.cfg.exclude_groups.empty() ? ImGuiTreeNodeFlags_DefaultOpen : 0)) {
+		ImGui::TextWrapped("%s", text("One group per line. Name | enabled (1/0) | hash,hash",
+			"每行一组，格式为 名字 | 开关(1/0) | hash,hash"));
+		const float lines = static_cast<float>(std::clamp<size_t>(g.cfg.exclude_groups.size() + 2, 6, 16));
+		g.exclude_edits |= ImGui::InputTextMultiline("##exclude_groups", g.exclude_groups_input.data(),
+			g.exclude_groups_input.size(), ImVec2(-1.0f, lines * ImGui::GetTextLineHeightWithSpacing()),
+			ImGuiInputTextFlags_CallbackResize, resize_text_buffer, &g.exclude_groups_input);
+		if (ImGui::Button(text("Apply excluded groups", "应用屏蔽组"))) {
+			if (apply_exclude_groups_editor())
+				show_notification(true, text("Excluded groups saved", "屏蔽组已保存"));
+			else
+				show_notification(false, capture_failure_message(text("Invalid group text or save failed",
+					"屏蔽组格式错误或保存失败")));
+		}
+		ImGui::SameLine();
+		if (ImGui::Button(text("Discard changes", "放弃编辑")))
+			sync_exclude_groups_editor();
 	}
 	if (g.hotkey_capture_target != 0)
 		ImGui::TextUnformatted(text("Esc cancels, Backspace clears", "Esc 取消，Backspace 清除"));
 	process_hotkey_capture(runtime);
+	ImGui::EndDisabled();
 }
 
 void on_destroy_device(device *) {
+	g.furniture_runtime = nullptr;
+	g.depth_preview = g.depth_ready = g.depth_rendered = false;
+	g.screenshot_hidden_techniques.clear();
 	g.replay_capture_active = false;
 	g.shader_selector_active = false;
 	g.shader_selector_skip_present = false;
@@ -4886,6 +5262,17 @@ void on_reshade_present(effect_runtime *runtime) {
 				std::string(text("Group enabled: ", "已启用组：")) + group.name :
 				std::string(text("Group disabled: ", "已禁用组：")) + group.name);
 		}
+	}
+	if (runtime && g.furniture_runtime == runtime) {
+		if (g.depth_ready && !g.game_image_valid)
+			capture_game_image(runtime, "furniture_present");
+		capture_furniture_outputs(runtime);
+		g.furniture_runtime = nullptr;
+		g.depth_ready = g.depth_rendered = false;
+		restore_screenshot_hidden_techniques(runtime);
+		sync_depth_preview(runtime, g.depth_preview);
+	} else if (g.furniture_runtime) {
+		return;
 	}
 	if (g.replay_capture_active) {
 		capture_replay_outputs(runtime);
@@ -4917,19 +5304,28 @@ void on_reshade_present(effect_runtime *runtime) {
 	const bool capture_pressed = runtime_hotkey_pressed(runtime, g.cfg.capture_key,
 		g.cfg.capture_modifiers) || poll_trigger_file();
 	if (capture_pressed) {
+		if (!g.config_loaded) {
+			capture_failure(g.config_error);
+			return;
+		}
+		if (g.cfg.mode.furniture && !arm_furniture(runtime))
+			return;
 		reset_replay_frame_state();
 		g.game_image_valid = false;
 		// 禁用 enabled_in_screenshot=false 的预览 technique，
 		// 避免污染 _Game.png。present 是非渲染时机，set_technique_state 不会重入。
 		hide_screenshot_excluded_techniques(runtime);
-		g.replay_capture_active = true;
+		if (!g.cfg.mode.furniture)
+			g.replay_capture_active = true;
 		log_line("capture armed: next frame capture active");
 		show_notification(true, text("NS Alpha Capture - Capturing next color frame", "NS Alpha Capture - 正在捕获下一帧画面"));
 	}
 
 	const bool reload_pressed = runtime_hotkey_pressed(runtime, g.cfg.reload_key,
 		g.cfg.reload_modifiers);
-	if (reload_pressed) {
+	if (reload_pressed && !capturing()) {
+		if (g.depth_preview)
+			sync_depth_preview(runtime, false);
 		const bool discarded_edits = g.group_editor_index >= 0 || g.rule_editor_index >= 0;
 		if (load_config()) {
 			if (ensure_output_directory()) {
@@ -4953,6 +5349,8 @@ void on_reshade_overlay(effect_runtime *runtime) {
 	// 额外触发 finish_effects，那时 _back_buffer_resolved 还是上一帧残留（含面板）。
 	if (g.replay_capture_active && !g.game_image_valid)
 		capture_game_image(runtime, "overlay");
+	if (runtime == g.furniture_runtime && g.depth_ready && !g.game_image_valid)
+		capture_game_image(runtime, "furniture_overlay");
 	if (g.notification_message.empty() || GetTickCount64() >= g.notification_expires_at)
 		return;
 
@@ -4995,6 +5393,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
 		reshade::register_event<reshade::addon_event::draw>(on_draw);
 		reshade::register_event<reshade::addon_event::draw_indexed>(on_draw_indexed);
 		reshade::register_event<reshade::addon_event::clear_render_target_view>(on_clear_render_target_view);
+		reshade::register_event<reshade::addon_event::reshade_render_technique>(on_render_technique);
 		reshade::register_event<reshade::addon_event::reshade_begin_effects>(on_reshade_begin_effects);
 	reshade::register_event<reshade::addon_event::reshade_finish_effects>(on_reshade_finish_effects);
 		reshade::register_event<reshade::addon_event::reshade_reloaded_effects>(on_reshade_reloaded_effects);
@@ -5008,6 +5407,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
 		reshade::unregister_event<reshade::addon_event::reshade_overlay>(on_reshade_overlay);
 		reshade::unregister_event<reshade::addon_event::reshade_present>(on_reshade_present);
 		reshade::unregister_event<reshade::addon_event::reshade_reloaded_effects>(on_reshade_reloaded_effects);
+		reshade::unregister_event<reshade::addon_event::reshade_render_technique>(on_render_technique);
 		reshade::unregister_event<reshade::addon_event::reshade_begin_effects>(on_reshade_begin_effects);
 	reshade::unregister_event<reshade::addon_event::reshade_finish_effects>(on_reshade_finish_effects);
 		reshade::unregister_event<reshade::addon_event::clear_render_target_view>(on_clear_render_target_view);

@@ -61,6 +61,10 @@ foreach ($destinationPath in $Destination) {
     }
 }
 
+$furnitureSource = Join-Path $projectRoot 'NS_FurnitureCapture.fx'
+if (-not (Test-Path -LiteralPath $furnitureSource -PathType Leaf)) {
+    throw "Missing furniture effect: $furnitureSource"
+}
 $requiredFiles = @(
     'reshade-addons\NS_AlphaCapture.ini',
     'reshade-shaders\NS\NS_AlphaBase.fx',
@@ -119,7 +123,11 @@ if ($PSCmdlet.ShouldProcess($releaseAddon, 'copy the user-tested addon')) {
     }
 }
 
-$versionText = "NS Alpha Capture $Version`nVerified with ReShade 6.3.3.0 / FFXIV DX11 / addon API 14`n"
+$furniturePath = Join-Path $releaseRoot 'reshade-shaders\NS\NS_FurnitureCapture.fx'
+if ($PSCmdlet.ShouldProcess($furniturePath, 'copy furniture depth effect')) {
+    Copy-Item -LiteralPath $furnitureSource -Destination $furniturePath -Force
+}
+$versionText = "NS Alpha Capture $Version`nTarget: ReShade / FFXIV DX11`n"
 if ($PSCmdlet.ShouldProcess($versionPath, "write version $Version")) {
     [System.IO.File]::WriteAllText($versionPath, $versionText, $utf8NoBom)
 }
@@ -146,6 +154,7 @@ try {
         @{ Source = (Join-Path $releaseRoot 'reshade-addons\NS_AlphaCapture.ini'); Relative = 'reshade-addons\NS_AlphaCapture.ini' },
         @{ Source = (Join-Path $releaseRoot 'reshade-shaders\NS\NS_AlphaBase.fx'); Relative = 'reshade-shaders\NS\NS_AlphaBase.fx' },
         @{ Source = (Join-Path $releaseRoot 'reshade-shaders\NS\NS_VFXCapture.fx'); Relative = 'reshade-shaders\NS\NS_VFXCapture.fx' },
+        @{ Source = $furniturePath; Relative = 'reshade-shaders\NS\NS_FurnitureCapture.fx' },
         @{ Source = $licensePath; Relative = 'LICENSE.txt' },
         @{ Source = $thirdPartyNoticesPath; Relative = 'THIRD_PARTY_NOTICES.txt' }
     )
@@ -172,6 +181,7 @@ $checksumEntries = @(
     @{ Path = (Join-Path $releaseRoot 'reshade-addons\NS_AlphaCapture.ini'); Name = 'NS_AlphaCapture.ini' },
     @{ Path = (Join-Path $releaseRoot 'reshade-shaders\NS\NS_AlphaBase.fx'); Name = 'NS_AlphaBase.fx' },
     @{ Path = (Join-Path $releaseRoot 'reshade-shaders\NS\NS_VFXCapture.fx'); Name = 'NS_VFXCapture.fx' },
+    @{ Path = $furniturePath; Name = 'NS_FurnitureCapture.fx' },
     @{ Path = $licensePath; Name = 'LICENSE.txt' },
     @{ Path = $thirdPartyNoticesPath; Name = 'THIRD_PARTY_NOTICES.txt' },
     @{ Path = $zipPath; Name = 'NS-AlphaCapture.zip' }
@@ -181,6 +191,7 @@ $expectedZipEntries = @(
     'reshade-addons\NS_AlphaCapture.ini',
     'reshade-shaders\NS\NS_AlphaBase.fx',
     'reshade-shaders\NS\NS_VFXCapture.fx',
+    'reshade-shaders\NS\NS_FurnitureCapture.fx',
     'LICENSE.txt',
     'THIRD_PARTY_NOTICES.txt'
 )
@@ -188,9 +199,9 @@ if (Test-Path -LiteralPath $zipPath -PathType Leaf) {
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $archive = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
     try {
-        $actualZipEntries = @($archive.Entries | ForEach-Object { $_.FullName })
-        if (($actualZipEntries -join '|') -ne ($expectedZipEntries -join '|')) {
-            throw "Release ZIP entries differ from the fixed six-file contract."
+        $actualZipEntries = @($archive.Entries | ForEach-Object { $_.FullName.Replace('\', '/') } | Sort-Object)
+        if (($actualZipEntries -join '|') -ne ((($expectedZipEntries -replace '\\','/') | Sort-Object) -join '|')) {
+            throw "Release ZIP entries differ from the expected file list."
         }
         $zipDllEntry = $archive.GetEntry('reshade-addons\NS_AlphaCapture.addon64')
         if ($null -eq $zipDllEntry) {
